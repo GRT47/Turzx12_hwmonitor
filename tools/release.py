@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -82,8 +83,27 @@ def build(v):
     return zpath
 
 
+def github_token():
+    """GITHUB_TOKEN, 없으면 Git 로그인 관리자에 저장된 GitHub 로그인 (화면에 출력하지 않는다)"""
+    t = os.environ.get("GITHUB_TOKEN", "").strip()
+    if t:
+        return t
+    try:
+        r = subprocess.run(["git", "credential", "fill"], input="protocol=https
+host=github.com
+
+", capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        for line in r.stdout.splitlines():
+            if line.startswith("password="):
+                return line[len("password="):].strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
 def upload(v, notes, zpath):
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    token = github_token()
     sums = os.path.join(OUT, "SHA256SUMS.txt")
     if not token:
         print(f"\nGITHUB_TOKEN이 없어 올리지 않았습니다. 웹에서 올리려면:\n"
@@ -92,8 +112,11 @@ def upload(v, notes, zpath):
         return
     api = f"https://api.github.com/repos/{version.REPO}"
     hdr = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "PanelTheme-release"}
-    req = urllib.request.Request(f"{api}/releases", data=json.dumps({"tag_name": f"v{v}", "name": f"v{v}", "body": notes}).encode(), headers=hdr, method="POST")
-    rel = json.load(urllib.request.urlopen(req))
+    req = urllib.request.Request(f"{api}/releases", data=json.dumps({"tag_name": f"v{v}", "target_commitish": "main", "name": f"v{v}", "body": notes}).encode(), headers=hdr, method="POST")
+    try:
+        rel = json.load(urllib.request.urlopen(req))
+    except urllib.error.HTTPError as e:
+        sys.exit(f"릴리스를 만들지 못했습니다 ({e.code}): {e.read().decode('utf8', 'replace')[:300]}")
     up = rel["upload_url"].split("{")[0]
     for p, ctype in ((zpath, "application/zip"), (sums, "text/plain")):
         with open(p, "rb") as f:
