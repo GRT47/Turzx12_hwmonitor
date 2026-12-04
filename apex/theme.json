@@ -1,0 +1,8 @@
+{
+  "name": "에이펙스 콕핏",
+  "entry": "theme.js",
+  "preview": "preview.png",
+  "order": 50,
+  "photo": false,
+  "description": "F1·슈퍼카 디지털 계기판 텔레메트리 클러스터"
+}

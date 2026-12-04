@@ -1,0 +1,8 @@
+{
+  "name": "아날로그 하이파이",
+  "entry": "theme.js",
+  "preview": "preview.png",
+  "order": 60,
+  "photo": false,
+  "description": "빈티지 오디오 앰프 · 아날로그 VU 미터 & VFD 스튜디오 랙"
+}
