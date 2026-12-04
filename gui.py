@@ -219,6 +219,7 @@ class Bridge(QObject):
     upd_found = Signal(object, bool)
     upd_msg = Signal(str, str)
     upd_ready = Signal(str)
+    th_msg = Signal(str, str, object)
 
 
 def label(text, name="", wrap=False):
@@ -577,6 +578,8 @@ class Window(QWidget):
         self.bridge.upd_found.connect(self._on_update_found)
         self.bridge.upd_msg.connect(self._on_update_msg)
         self.bridge.upd_ready.connect(self._on_update_ready)
+        self.bridge.th_msg.connect(self._on_theme_msg)
+        self.theme_upd, self._th_busy = None, False
         self.update_rel, self._upd_busy = None, False
         self._resume_restart = False
         self._user_stopped = False
@@ -898,7 +901,25 @@ class Window(QWidget):
             br.addWidget(b)
         br.addStretch()
         s.addLayout(br)
-        self.u_auto = Toggle("자동으로 확인", "켤 때와 6시간마다 새 버전이 있는지 확인하고 알려 줍니다. 설치는 직접 누를 때만 합니다")
+        s.addSpacing(6)
+        th = QHBoxLayout()
+        th.setSpacing(12)
+        tv = QVBoxLayout()
+        tv.setSpacing(2)
+        tv.addWidget(label("테마", "cap"))
+        self.t_ver = label("", "big")
+        tv.addWidget(self.t_ver)
+        th.addLayout(tv)
+        th.addSpacing(18)
+        self.t_msg = label("아직 확인하지 않았습니다.", "mute", True)
+        th.addWidget(self.t_msg, 1)
+        self.t_install = QPushButton("테마 업데이트")
+        self.t_install.setObjectName("pill")
+        self.t_install.clicked.connect(self.install_themes)
+        self.t_install.hide()
+        th.addWidget(self.t_install)
+        s.addLayout(th)
+        self.u_auto = Toggle("자동으로 확인", "켤 때와 6시간마다 프로그램과 테마의 새 버전을 확인하고 알려 줍니다. 설치는 직접 누를 때만 합니다")
         self.u_auto.toggled.connect(self.changed)
         s.addWidget(self.u_auto)
         v.addWidget(f)
@@ -1023,6 +1044,7 @@ class Window(QWidget):
         self.v_smooth.setCurrentIndex(min(range(4), key=lambda i: abs(self.v_smooth.itemData(i) - c["smooth"])))
         self.a_run.setChecked(c["autorun_panel"])
         self.u_auto.setChecked(c["update"]["auto_check"])
+        self._show_theme_ver()
         self.combos[0].addItems(sorted({r["sido"] for r in self.regions}))
         self.sync_region()
 
@@ -1217,6 +1239,74 @@ class Window(QWidget):
                 self.bridge.upd_msg.emit(str(e), "bad" if manual else "mute")
             except Exception as e:
                 self.bridge.upd_msg.emit(f"업데이트 확인 오류: {type(e).__name__}", "bad")
+        threading.Thread(target=job, daemon=True).start()
+        self.check_themes(manual)
+
+    def _show_theme_ver(self):
+        loc = updater.theme_local()
+        self.t_ver.setText((loc.get("date", "")[:10] or loc.get("sha", "")[:7]) if loc else "기본")
+
+    def check_themes(self, manual):
+        if self._th_busy:
+            return
+        if os.path.exists(os.path.join(settings.THEMES_DIR, ".git")):
+            self.t_ver.setText("git")
+            self.t_msg.setText("테마 폴더를 git(themes 브랜치)으로 관리 중입니다. git pull로 갱신하세요.")
+            return
+        self._th_busy = True
+        self.t_msg.setText("확인 중…")
+
+        def job():
+            try:
+                info = updater.theme_check()
+                if info:
+                    self.bridge.th_msg.emit(f"새 테마가 있습니다 ({info['date'][:10]}): {info['message']}", "found", info)
+                else:
+                    self.bridge.th_msg.emit("테마가 최신입니다.", "ok", None)
+            except updater.UpdateError as e:
+                self.bridge.th_msg.emit(str(e), "bad" if manual else "mute", None)
+            except Exception as e:
+                self.bridge.th_msg.emit(f"테마 확인 오류: {type(e).__name__}", "bad", None)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _on_theme_msg(self, text, tone, info):
+        self._th_busy = False
+        if tone == "found":
+            ok, why = updater.can_update_themes()
+            self.theme_upd = info
+            self.t_install.setVisible(ok)
+            self.t_install.setEnabled(True)
+            text += "" if ok else f" ({why})"
+            tone = "text" if ok else "warn"
+        elif tone == "done":
+            self.t_install.hide()
+            self.theme_upd = None
+            self._show_theme_ver()
+            self.reload_themes()
+            tone = "ok"
+        self.t_msg.setText(text)
+        self.t_msg.setStyleSheet(f"color:{C.get(tone, C['mute'])};")
+
+    def install_themes(self):
+        info = self.theme_upd
+        if not info or self._th_busy:
+            return
+        self._th_busy = True
+        self.t_install.setEnabled(False)
+        self.t_msg.setText("테마 받는 중…")
+
+        def job():
+            try:
+                done, skipped = updater.theme_install(info)
+                msg = f"테마 {len(done)}개를 업데이트했습니다" + (f": {', '.join(done)}" if done else "")
+                if skipped:
+                    msg += ". 건너뜀: " + ", ".join(f"{n}({w})" for n, w in skipped)
+                _log(f"themes updated to {info['sha'][:7]}: {done} skipped={skipped}")
+                self.bridge.th_msg.emit(msg, "done", None)
+            except updater.UpdateError as e:
+                self.bridge.th_msg.emit(str(e), "bad", None)
+            except Exception as e:
+                self.bridge.th_msg.emit(f"테마 업데이트 오류: {type(e).__name__}", "bad", None)
         threading.Thread(target=job, daemon=True).start()
 
     def _on_update_msg(self, text, tone):

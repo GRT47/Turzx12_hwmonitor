@@ -52,6 +52,10 @@ def themes_from_branch(dst):
         p = os.path.join(dst, n)
         if os.path.exists(p):
             os.remove(p)
+    sha = subprocess.run(["git", "-C", ROOT, "rev-parse", "themes"], capture_output=True, text=True, check=True).stdout.strip()
+    date = subprocess.run(["git", "-C", ROOT, "log", "-1", "--format=%cI", "themes"], capture_output=True, text=True, check=True).stdout.strip()
+    with open(os.path.join(dst, ".theme_source.json"), "w", encoding="utf8") as f:
+        json.dump({"sha": sha, "date": date}, f)
 
 
 def build(v):

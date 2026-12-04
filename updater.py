@@ -218,3 +218,108 @@ def launch_apply(staged, run_args=""):
         subprocess.Popen(cmd, creationflags=base | 0x01000000, close_fds=True)  # CREATE_BREAKAWAY_FROM_JOB
     except OSError:
         subprocess.Popen(cmd, creationflags=base, close_fds=True)
+
+
+# ---- 테마 업데이트 (themes 브랜치) ----
+CODELOAD = os.environ.get("PANELTHEME_UPDATE_CODELOAD", "https://codeload.github.com")  # 시험용으로만 바꾼다
+THEME_BRANCH = "themes"
+THEME_STAMP = ".theme_source.json"
+
+
+def themes_dir():
+    import settings
+    return settings.THEMES_DIR
+
+
+def theme_local():
+    """설치된 테마의 출처 커밋 {"sha", "date"} (모르면 빈 dict)"""
+    try:
+        with open(os.path.join(themes_dir(), THEME_STAMP), encoding="utf8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def can_update_themes():
+    d = themes_dir()
+    if os.path.exists(os.path.join(d, ".git")):
+        return False, "테마 폴더가 git 작업 폴더입니다. git pull로 갱신하세요."
+    try:
+        os.makedirs(d, exist_ok=True)
+        probe = os.path.join(d, ".write_test")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError:
+        return False, "테마 폴더에 쓸 수 없습니다."
+    return True, ""
+
+
+def theme_check():
+    """themes 브랜치에 새 커밋이 있으면 {"sha", "date", "message"}, 최신이면 None"""
+    d = json.loads(_get(f"{API}/repos/{version.REPO}/commits/{THEME_BRANCH}"))
+    sha = d.get("sha", "")
+    if not sha:
+        raise UpdateError("테마 정보를 읽을 수 없습니다.")
+    if sha == theme_local().get("sha"):
+        return None
+    c = d.get("commit", {})
+    return {"sha": sha, "date": (c.get("committer") or {}).get("date", ""), "message": (c.get("message") or "").splitlines()[0][:80]}
+
+
+def theme_install(info):
+    """테마를 받아 설치하고 (바뀐 테마 목록, 건너뛴 테마와 이유)를 돌려준다.
+
+    받은 파일로 덮어쓰기만 하고 지우지는 않는다: 직접 만든 테마와 default_photo 같은 로컬 파일은 남는다.
+    theme.json의 "min_app"이 현재 버전보다 높으면 그 테마는 건너뛴다.
+    """
+    ok, why = can_update_themes()
+    if not ok:
+        raise UpdateError(why)
+    data = _get(f"{CODELOAD}/{version.REPO}/zip/{info['sha']}", timeout=60)
+    tmp = tempfile.mkdtemp(prefix="paneltheme_update_themes_")
+    try:
+        zpath = os.path.join(tmp, "themes.zip")
+        with open(zpath, "wb") as f:
+            f.write(data)
+        src_root = os.path.join(tmp, "x")
+        try:
+            with zipfile.ZipFile(zpath) as z:
+                for n in z.namelist():
+                    t = os.path.realpath(os.path.join(src_root, n))
+                    if os.path.commonpath([os.path.realpath(src_root), t]) != os.path.realpath(src_root):
+                        raise UpdateError("테마 파일 안에 잘못된 경로가 있습니다.")
+                z.extractall(src_root)
+        except zipfile.BadZipFile:
+            raise UpdateError("테마 파일을 풀 수 없습니다.") from None
+        tops = os.listdir(src_root)
+        src = os.path.join(src_root, tops[0]) if len(tops) == 1 and os.path.isdir(os.path.join(src_root, tops[0])) else src_root
+        dst = themes_dir()
+        os.makedirs(dst, exist_ok=True)
+        done, skipped, cur = [], [], parse_version(current())
+        for name in sorted(os.listdir(src)):
+            sp = os.path.join(src, name)
+            if name.startswith(".") or name.startswith("_"):
+                continue
+            if os.path.isfile(sp):
+                if name.lower().endswith(".md"):
+                    shutil.copy2(sp, os.path.join(dst, name))
+                continue
+            if not any(os.path.isfile(os.path.join(sp, f)) for f in ("theme.js", "index.html", "theme.json")):
+                continue
+            try:
+                with open(os.path.join(sp, "theme.json"), encoding="utf-8-sig") as f:
+                    need = parse_version(str(json.load(f).get("min_app", "")))
+            except (OSError, ValueError, AttributeError):
+                need = None
+            if need and need > cur:
+                skipped.append((name, f"프로그램 v{'.'.join(map(str, need))} 이상 필요"))
+                continue
+            shutil.copytree(sp, os.path.join(dst, name), dirs_exist_ok=True)
+            done.append(name)
+        with open(os.path.join(dst, THEME_STAMP), "w", encoding="utf8") as f:
+            json.dump({"sha": info["sha"], "date": info.get("date", "")}, f)
+        return done, skipped
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
