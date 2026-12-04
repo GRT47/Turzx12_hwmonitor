@@ -89,10 +89,7 @@ def github_token():
     if t:
         return t
     try:
-        r = subprocess.run(["git", "credential", "fill"], input="protocol=https
-host=github.com
-
-", capture_output=True, text=True, timeout=120,
+        r = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n", capture_output=True, text=True, timeout=120,
                            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
         for line in r.stdout.splitlines():
             if line.startswith("password="):
