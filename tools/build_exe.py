@@ -43,7 +43,7 @@ try:
     if os.path.isdir(src_themes):
         if os.path.exists(dst_themes):
             shutil.rmtree(dst_themes)
-        shutil.copytree(src_themes, dst_themes)
+        shutil.copytree(src_themes, dst_themes, ignore=shutil.ignore_patterns(".git", ".gitignore"))
     if custom_bak:
         os.makedirs(dst_themes, exist_ok=True)
         for n in os.listdir(custom_bak):

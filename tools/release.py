@@ -10,12 +10,14 @@
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.request
 import zipfile
 
@@ -36,11 +38,28 @@ def set_version(v):
         f.write(s)
 
 
+def themes_from_branch(dst):
+    """릴리스에는 themes 브랜치에 커밋된 테마만 넣는다 (로컬 사진 등이 섞이지 않게)"""
+    try:
+        data = subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", "themes"], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        sys.exit("themes 브랜치를 읽을 수 없습니다. git worktree add themes themes 를 먼저 하세요.")
+    shutil.rmtree(dst, ignore_errors=True)
+    os.makedirs(dst)
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(dst, filter="data")
+    for n in (".gitignore",):
+        p = os.path.join(dst, n)
+        if os.path.exists(p):
+            os.remove(p)
+
+
 def build(v):
     dist = os.path.join(OUT, "build")
     shutil.rmtree(dist, ignore_errors=True)
     subprocess.run([sys.executable, os.path.join(ROOT, "tools", "build_exe.py"), os.path.relpath(dist, ROOT)], check=True, cwd=ROOT)
     app = os.path.join(dist, "PanelTheme")
+    themes_from_branch(os.path.join(app, "themes"))
     zpath = os.path.join(OUT, f"PanelTheme-v{v}-win64.zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for dp, dirs, files in os.walk(app):
