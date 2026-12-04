@@ -1,0 +1,9 @@
+{
+  "name": "프로미스나인",
+  "entry": "theme.js",
+  "preview": "preview.png",
+  "order": 40,
+  "photo": true,
+  "description": "fromis_9 · flover 포토 & 네온 에디션",
+  "default_photo": "default_photo.gif"
+}

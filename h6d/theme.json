@@ -1,0 +1,7 @@
+{
+  "name": "텔레메트리 다크",
+  "entry": "theme.js",
+  "preview": "preview.png",
+  "order": 30,
+  "description": "다크 4컬럼 텔레메트리"
+}
