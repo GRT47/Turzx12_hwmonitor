@@ -32,17 +32,17 @@ SKIP = {"config.json", "config.json.tmp", "paneltheme.log", "update.log"}
 
 def set_version(v):
     p = os.path.join(ROOT, "version.py")
-    with open(p, encoding="utf8") as f:
+    with open(p, encoding="utf8", newline="") as f:
         s = f.read()
     s = re.sub(r'__version__ = "[^"]*"', f'__version__ = "{v}"', s)
-    with open(p, "w", encoding="utf8") as f:
+    with open(p, "w", encoding="utf8", newline="") as f:
         f.write(s)
 
 
 def themes_from_branch(dst):
     """릴리스에는 themes 브랜치에 커밋된 테마만 넣는다 (로컬 사진 등이 섞이지 않게)"""
     try:
-        data = subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", "themes"], capture_output=True, check=True).stdout
+        data = subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", "refs/heads/themes"], capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         sys.exit("themes 브랜치를 읽을 수 없습니다. git worktree add themes themes 를 먼저 하세요.")
     shutil.rmtree(dst, ignore_errors=True)
@@ -53,8 +53,8 @@ def themes_from_branch(dst):
         p = os.path.join(dst, n)
         if os.path.exists(p):
             os.remove(p)
-    sha = subprocess.run(["git", "-C", ROOT, "rev-parse", "themes"], capture_output=True, text=True, check=True).stdout.strip()
-    date = subprocess.run(["git", "-C", ROOT, "log", "-1", "--format=%cI", "themes"], capture_output=True, text=True, check=True).stdout.strip()
+    sha = subprocess.run(["git", "-C", ROOT, "rev-parse", "refs/heads/themes"], capture_output=True, text=True, check=True).stdout.strip()
+    date = subprocess.run(["git", "-C", ROOT, "log", "-1", "--format=%cI", "refs/heads/themes", "--"], capture_output=True, text=True, check=True).stdout.strip()
     with open(os.path.join(dst, ".theme_source.json"), "w", encoding="utf8") as f:
         json.dump({"sha": sha, "date": date}, f)
 
