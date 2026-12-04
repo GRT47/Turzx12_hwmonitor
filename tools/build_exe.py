@@ -44,6 +44,16 @@ try:
         if os.path.exists(dst_themes):
             shutil.rmtree(dst_themes)
         shutil.copytree(src_themes, dst_themes, ignore=shutil.ignore_patterns(".git", ".gitignore"))
+        # 테마 폴더가 themes 브랜치(git worktree)면 출처 커밋을 기록해 테마 업데이트가 비교할 수 있게 한다
+        try:
+            import json
+            import subprocess
+            sha = subprocess.run(["git", "-C", src_themes, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            date = subprocess.run(["git", "-C", src_themes, "log", "-1", "--format=%cI"], capture_output=True, text=True, check=True).stdout.strip()
+            with open(os.path.join(dst_themes, ".theme_source.json"), "w", encoding="utf8") as f:
+                json.dump({"sha": sha, "date": date}, f)
+        except (OSError, subprocess.CalledProcessError):
+            pass
     if custom_bak:
         os.makedirs(dst_themes, exist_ok=True)
         for n in os.listdir(custom_bak):
