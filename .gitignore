@@ -1,0 +1,22 @@
+# 개인 설정, 로그, 빌드 결과
+config.json
+config.json.tmp
+*.log
+__pycache__/
+build/
+dist/
+dist_*/
+release/
+_t_*/
+backup/
+.write_test
+
+# 사진 (초상권·저작권) - 저장소에 올리지 않는다
+promise/
+**/default_photo.*
+
+# 테마는 themes 브랜치에서 관리한다 (git worktree add themes themes)
+themes/
+
+# 직접 만드는 결과물
+aida64/
