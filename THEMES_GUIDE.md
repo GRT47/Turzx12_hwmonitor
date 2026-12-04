@@ -46,7 +46,9 @@ themes/
 | `preview` | GUI 카드 미리보기 이미지 경로 | `preview.png` / `.jpg` / `.webp` 자동 탐색, 없으면 기본 카드 |
 | `order` | 목록 정렬 순서 (숫자가 작을수록 앞) | `100` |
 | `photo` | 포토 프레임(`CFG.photos`) 사용 여부 | `false` |
-| `description` | 테마 버튼 마우스 오버 툴팁 | `""` |
+| `description` | 테마 카드에 보이는 설명 | `""` |
+| `default_photo` | 사진을 고르지 않았을 때 쓸 테마 폴더 안의 사진 (예: `default_photo.gif`). 저장소에는 올리지 않습니다 | 없음 |
+| `min_app` | 이 테마가 필요로 하는 최소 프로그램 버전 (예: `"1.1.0"`). 더 낮은 프로그램은 테마 업데이트 때 이 테마를 건너뜁니다 | 없음 |
 
 ---
 
@@ -152,7 +154,7 @@ registerTheme('my_theme', function () {
 - VRAM: `VLOAD`(%), `VTEMP`(°C), `VUSED`(MB), `VTOTAL`(MB), `GPUMCLK`(MHz)
 - RAM: `RAMLOAD`(%), `RUSED`(MB), `RFREE`(MB), `RTOTAL`(MB), `RTEMP`(°C), `MEMCLK`(MHz), `DIMMV`(V)
 - 시스템/디스크/네트워크: `FAN1`, `FAN2`, `VRM`, `BOARD`, `HDDTEMP`, `DRVLOAD`, `DREAD`, `DWRITE`, `DOWN`(KB/s), `UP`(KB/s)
-- 배열/문자: `cores` (`[{load}, ...]`), `drives` (`[{name, used, total, pct}, ...]`), `uptime`
+- 배열/문자: `cores` (스레드별 사용률 숫자 배열, 예: `[35.2, 12.0, ...]`), `drives` (`[[드라이브 문자, 사용률], ...]`, 예: `[["C", 73.0], ["D", 99.4]]`), `uptime` (예: `"4일 2시간"`)
 
 ### 3. 날씨 `window.setWeather(w)`
 
@@ -164,3 +166,12 @@ registerTheme('my_theme', function () {
 
 - 12.3인치 패널은 헤드리스 브라우저의 화면을 JPEG로 캡처해 USB로 전송합니다.
 - **반투명(`backdrop-filter`, `rgba` 큰 면적 오버레이)**이나 **`clip-path` 내부의 매 프레임 `opacity` 변화**는 화면 전체 재합성을 유발해 프레임 드랍이 생길 수 있습니다. 가급적 불투명 카드와 고정 레이어를 권장합니다.
+
+---
+
+## 테마 배포와 업데이트
+
+- 이 폴더는 GitHub 저장소의 `themes` 브랜치입니다. 여기에 커밋하고 올리면, 설치된 프로그램의 **설정 > 프로그램 > 테마 업데이트**로 받을 수 있습니다(프로그램을 다시 설치할 필요 없음).
+- 업데이트는 받은 파일로 덮어쓰기만 합니다. 사용자가 직접 만든 테마 폴더와 `default_photo` 같은 로컬 파일은 지워지지 않습니다. 내장 테마를 직접 고쳤다면 덮어써집니다.
+- 새 부품이나 엔진 기능이 필요한 테마는 `theme.json`에 `min_app`을 적어 두세요. 구버전 프로그램이 망가진 화면을 받지 않습니다.
+
