@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Shinkansen / Transit LCD Monitor</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#f4f7fb}
+  canvas{position:absolute;left:0;top:0;width:1920px;height:720px;transform-origin:0 0;display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="720"></canvas>
+<script>
+const CFG=Object.assign({theme:'trainlcd',fps:30,rotate:90,vram:10240,ram:32690,number_interval:2,smooth:.4,animate:true,weather:true},window.CFG||{});
+const cv=document.getElementById('c');
+cv.style.transform=CFG.rotate===270?'translate(0,1920px) rotate(-90deg)':CFG.rotate===90?'translate(720px,0) rotate(90deg)':'';
+const ctx=cv.getContext('2d',{alpha:false});
+
+const FONT='"Segoe UI","Malgun Gothic",sans-serif';
+const KEYS=['CPULOAD','CPUTEMP','CPUCLOCK','CPUPWR','CPUFAN','GPULOAD','GPUTEMP','HOT','GPUPWR','GPUCLOCK','TDP','VLOAD','VTEMP','VUSED','GPUMCLK','RAMLOAD','RUSED','RFREE','MEMCLK','FAN1','HDDTEMP','VRM','BOARD','DREAD','DWRITE','DOWN','UP'];
+const STEP={CPULOAD:[1,2],GPULOAD:[1,2],VLOAD:[1,1],RAMLOAD:[1,1],CPUTEMP:[1,1],GPUTEMP:[1,1],HOT:[1,1],VTEMP:[1,1],HDDTEMP:[1,1],VRM:[1,1],BOARD:[1,1],CPUCLOCK:[50,60],GPUCLOCK:[15,20],CPUPWR:[1,2],GPUPWR:[1,2],TDP:[1,2],CPUFAN:[10,20],FAN1:[10,20],VUSED:[10,30],RUSED:[10,50],RFREE:[10,50],MEMCLK:[1,10],GPUMCLK:[1,10],DREAD:[1,1],DWRITE:[1,1],DOWN:[1,1],UP:[1,1]};
+const S={},E={},D={},FROM={},TO={};
+const W={temp:null,code:null,day:true,text:'',sub:'',city:''};
+const ARR={drives:[]},TXT={uptime:'--'};
+let ANIM=CFG.animate!==false,t0=performance.now(),lastNum=-1e9,first=true,lastDraw=0,tickX=420;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const WTXT=c=>c<=1?'맑음':c===2?'구름 조금':c===3?'흐림':c<=48?'안개':c<=57?'이슬비':c<=67?'비':c<=77?'눈':c<=82?'소나기':c<=86?'눈':'뇌우';
+
+function rrPath(g,x,y,w,h,r){
+ g.beginPath();g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);
+ g.lineTo(x+w,y+h-r);g.arcTo(x+w,y+h,x+w-r,y+h,r);
+ g.lineTo(x+r,y+h);g.arcTo(x,y+h,x,y+h-r,r);
+ g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.closePath();
+}
+
+const STATIONS=[
+ {code:'PC 01',name:'CPU', sub:'PROCESSOR', col:'#00a650', x:40,   w:439, loadK:'CPULOAD', tempK:'CPUTEMP', hotTh:85},
+ {code:'PC 02',name:'GPU', sub:'GRAPHICS',  col:'#0068b7', x:507,  w:439, loadK:'GPULOAD', tempK:'HOT',     hotTh:90},
+ {code:'PC 03',name:'VRAM',sub:'VIDEO MEM', col:'#7c4dff', x:974,  w:439, loadK:'VLOAD',   tempK:'VTEMP',   hotTh:95},
+ {code:'PC 04',name:'RAM', sub:'SYSTEM MEM',col:'#009688', x:1441, w:439, loadK:null,      tempK:null,      hotTh:999}
+];
+
+// ---- 밝은 객실 LCD 정적 배경 베이크 ----
+const bgCv=document.createElement('canvas');bgCv.width=1920;bgCv.height=720;
+(function bakeBG(){
+ const b=bgCv.getContext('2d');
+ b.fillStyle='#eef2f7';b.fillRect(0,0,1920,720);
+
+ // 상단 흰색 헤더 바 + JR 스타일 2색 노선 띠
+ b.fillStyle='#ffffff';b.fillRect(0,0,1920,146);
+ b.fillStyle='#00a650';b.fillRect(0,146,1920,7);
+ b.fillStyle='#0068b7';b.fillRect(0,153,1920,5);
+
+ // JR 스타일 사각 노선 심볼 [PC 01]
+ b.fillStyle='#ffffff';b.strokeStyle='#00a650';b.lineWidth=9;
+ rrPath(b,44,30,86,86,14);b.fill();b.stroke();
+ b.font=`800 22px ${FONT}`;b.fillStyle='#141b29';b.textAlign='center';
+ b.fillText('PC',87,64);
+ b.font=`800 34px ${FONT}`;b.fillText('01',87,100);
+
+ b.font=`700 16px ${FONT}`;b.fillStyle='#5c6b80';b.textAlign='left';
+ b.fillText('PC 텔레메트리 순환선  ·  SYSTEM TELEMETRY LINE',316,49);
+
+ // 상단 우측 시계 구분선
+ b.fillStyle='#dce3ee';b.fillRect(1548,26,2,94);
+
+ // 중앙 노선 트랙 바탕
+ b.fillStyle='#d9e2ef';rrPath(b,90,204,1740,14,7);b.fill();
+
+ // 4개 역 시간표 카드
+ STATIONS.forEach(st=>{
+  b.fillStyle='rgba(15,28,50,0.06)';rrPath(b,st.x+2,262,st.w,214,14);b.fill();
+  b.fillStyle='#ffffff';b.strokeStyle='#d7e0ec';b.lineWidth=1.5;
+  rrPath(b,st.x,258,st.w,214,14);b.fill();b.stroke();
+  b.fillStyle=st.col;rrPath(b,st.x+16,258,st.w-32,5,2.5);b.fill();
+  b.fillStyle='#eef2f7';b.fillRect(st.x+20,418,st.w-40,1.5);
+ });
+
+ // 하단 좌측: 6량 스토리지 혼잡도 카드
+ b.fillStyle='rgba(15,28,50,0.06)';rrPath(b,42,496,1096,158,14);b.fill();
+ b.fillStyle='#ffffff';b.strokeStyle='#d7e0ec';b.lineWidth=1.5;
+ rrPath(b,40,492,1096,158,14);b.fill();b.stroke();
+ b.font=`800 17px ${FONT}`;b.fillStyle='#141b29';b.textAlign='left';b.textBaseline='alphabetic';
+ b.fillText('차량별 스토리지 혼잡도  ·  STORAGE CAR CONGESTION',62,522);
+
+ // 혼잡도 범례
+ [['여유','#00a650',892],['보통','#f39c12',972],['혼잡','#e6002d',1052]].forEach(([t,c,lx])=>{
+  b.fillStyle=c;rrPath(b,lx,509,14,14,3);b.fill();
+  b.font=`700 14px ${FONT}`;b.fillStyle='#56657a';b.fillText(t,lx+20,521);
+ });
+ // 철도 레일선
+ b.fillStyle='#cbd5e3';b.fillRect(64,630,1048,4);
+
+ // 하단 우측: 객실 환경 카드
+ b.fillStyle='rgba(15,28,50,0.06)';rrPath(b,1162,496,720,158,14);b.fill();
+ b.fillStyle='#ffffff';b.strokeStyle='#d7e0ec';b.lineWidth=1.5;
+ rrPath(b,1160,492,720,158,14);b.fill();b.stroke();
+ b.font=`800 17px ${FONT}`;b.fillStyle='#141b29';b.fillText('객실 환경  ·  CABIN INFO',1182,522);
+ b.fillStyle='#e5ecf5';b.fillRect(1518,538,1.5,94);b.fillRect(1182,588,676,1.5);
+
+ // 최하단 다크 네이비 안내 자막 바
+ b.fillStyle='#142038';b.fillRect(0,668,1920,52);
+ b.fillStyle='#0d1628';b.fillRect(0,668,1920,2);
+ b.fillStyle='#f6b918';rrPath(b,36,678,128,32,6);b.fill();
+ b.font=`800 16px ${FONT}`;b.fillStyle='#142038';b.textAlign='center';b.textBaseline='middle';
+ b.fillText('안내 · INFO',100,694);
+})();
+
+// ---- 센서 수신 ----
+function calmNumbers(now){
+ const all=now-lastNum>=CFG.number_interval*1000-60;if(all)lastNum=now;
+ for(const k of KEYS){
+  const e=E[k];if(!Number.isFinite(e)){D[k]=NaN;continue}
+  const [u,dz]=STEP[k];if(!Number.isFinite(D[k])){D[k]=Math.round(e/u)*u;continue}
+  if(!all)continue;
+  const net=k==='DOWN'||k==='UP',unit=net&&e>=1000?10:u;
+  if(Math.abs(e-D[k])>=(net?Math.max(dz,D[k]*0.05):dz)||((k.endsWith('LOAD')||k==='HOT')&&(e<0.5||e>99.4)))
+   D[k]=Math.round(e/unit)*unit;
+ }
+}
+window.feed=function(d){
+ if(!d||typeof d!=='object')return;
+ if(Array.isArray(d.drives))ARR.drives=d.drives;
+ if(d.uptime)TXT.uptime=d.uptime;
+ Object.assign(FROM,S);
+ for(const k of KEYS){
+  const v=Number.isFinite(d[k])?d[k]:NaN;
+  if(!Number.isFinite(FROM[k]))FROM[k]=first?0:v;
+  E[k]=Number.isFinite(v)?(Number.isFinite(E[k])?E[k]+(v-E[k])*CFG.smooth:v):NaN;
+  TO[k]=E[k];
+ }
+ first=false;t0=performance.now();calmNumbers(t0);
+ if(!ANIM){for(const k of KEYS)S[k]=TO[k];drawFrame(t0,0.033);}
+};
+window.setWeather=function(w){if(w&&typeof w==='object')Object.assign(W,w);};
+
+function drawWeatherDaylight(cx,cy,code,day,nSec){
+ ctx.save();ctx.translate(cx,cy);
+ const rot=nSec*0.45,sw=Math.sin(nSec*1.2);
+ const sun=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(rot);
+  ctx.fillStyle='#f59e0b';ctx.beginPath();ctx.arc(0,0,13,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#f59e0b';ctx.lineWidth=3.5;ctx.lineCap='round';
+  for(let i=0;i<8;i++){const a=i*Math.PI/4;ctx.beginPath();ctx.moveTo(Math.cos(a)*18,Math.sin(a)*18);ctx.lineTo(Math.cos(a)*26,Math.sin(a)*26);ctx.stroke()}
+  ctx.restore();
+ };
+ const moon=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(sw*0.08);
+  ctx.fillStyle='#3b5bdb';ctx.beginPath();ctx.arc(0,0,17,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(6,-5,14,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+ };
+ const cloud=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox+sw*2,oy);ctx.scale(sc,sc);
+  ctx.fillStyle='#8c9bb0';
+  ctx.beginPath();ctx.arc(-10,3,11,0,Math.PI*2);ctx.arc(2,-3,14,0,Math.PI*2);ctx.arc(14,4,10,0,Math.PI*2);ctx.fillRect(-12,3,26,11);ctx.fill();
+  ctx.restore();
+ };
+ if(code<=1){day?sun(0,0,1):moon(0,0,1)}
+ else if(code===2){day?sun(10,-9,0.68):moon(10,-9,0.72);cloud(-2,4,0.94)}
+ else if(code===3){cloud(0,2,1)}
+ else if(code<=48){cloud(0,-5,0.9);ctx.strokeStyle='#64748b';ctx.lineWidth=3;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(-14,13);ctx.lineTo(14,13);ctx.moveTo(-10,20);ctx.lineTo(16,20);ctx.stroke()}
+ else if(code<=67||(code>=80&&code<=82)){cloud(0,-5,0.9);ctx.strokeStyle='#0088d1';ctx.lineWidth=3;ctx.lineCap='round';const ph=(nSec*1.8)%1;[-9,2,13].forEach(rx=>{ctx.beginPath();ctx.moveTo(rx-ph*3,10+ph*9);ctx.lineTo(rx-4-ph*3,19+ph*9);ctx.stroke()})}
+ else if(code<=86){cloud(0,-5,0.9);ctx.fillStyle='#5aa9ff';const ph=(nSec*0.9)%1;[-10,1,12].forEach((sx,i)=>{ctx.beginPath();ctx.arc(sx+Math.sin(nSec*2+i)*2,12+((ph+i*0.33)%1)*12,3,0,Math.PI*2);ctx.fill()})}
+ else{cloud(0,-5,0.9);ctx.fillStyle='#f59e0b';ctx.beginPath();ctx.moveTo(2,4);ctx.lineTo(-7,18);ctx.lineTo(0,18);ctx.lineTo(-4,29);ctx.lineTo(10,14);ctx.lineTo(3,14);ctx.closePath();ctx.fill()}
+ ctx.restore();
+}
+
+function drawBulletIcon(x,y){
+ ctx.save();ctx.translate(x,y);
+ ctx.fillStyle='#ffffff';ctx.strokeStyle='#0068b7';ctx.lineWidth=2.5;
+ ctx.beginPath();ctx.moveTo(-26,8);ctx.lineTo(16,8);ctx.quadraticCurveTo(30,8,34,2);ctx.quadraticCurveTo(24,-8,8,-8);ctx.lineTo(-26,-8);ctx.closePath();ctx.fill();ctx.stroke();
+ ctx.fillStyle='#0068b7';ctx.fillRect(-24,1,52,3);
+ ctx.fillStyle='#142038';ctx.fillRect(-18,-5,10,4);ctx.fillRect(-4,-5,10,4);ctx.fillRect(10,-4,8,3);
+ ctx.restore();
+}
+
+function drawFrame(now,dt){
+ const nSec=now*0.001,d=new Date(),z=n=>String(n).padStart(2,'0');
+ ctx.drawImage(bgCv,0,0);
+
+ // ---- 1. 상단 열차 등급 & 운행 상태 ----
+ const peak=Math.max(S.CPULOAD||0,S.GPULOAD||0);
+ const hot=(D.CPUTEMP||0)>=85||(D.HOT||0)>=90||(D.VTEMP||0)>=95;
+ const grade=hot?['특급 OVERHEAT','#e6002d']:peak>=75?['특급 OVERDRIVE','#e6002d']:peak>=40?['급행 EXPRESS','#eb7a00']:['쾌속 RAPID','#00a650'];
+ ctx.fillStyle=grade[1];rrPath(ctx,152,26,152,30,6);ctx.fill();
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle='#ffffff';ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(grade[0],228,41);
+
+ const headline=hot?'고온 주의 · THERMAL ALERT':peak>=75?'고부하 고속 주행 · HIGH LOAD':peak>=35?'활성 순항 중 · CRUISING':'정상 운행 중 · ON SCHEDULE';
+ ctx.font=`800 38px ${FONT}`;ctx.fillStyle=hot?'#d90429':'#141b29';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText(headline,152,106);
+
+ // 상단 날씨
+ if(CFG.weather!==false){
+  const ok=Number.isFinite(W.temp)&&Number.isFinite(W.code);
+  drawWeatherDaylight(1152,72,ok?W.code:0,W.day!==false,nSec);
+  const wTop=(W.city||'')+(ok?` ${W.text||WTXT(W.code)} · ${Math.round(W.temp)}°`:' 날씨 대기 중');
+  let sz=25;ctx.font=`800 ${sz}px ${FONT}`;
+  while(sz>16&&ctx.measureText(wTop).width>336){sz--;ctx.font=`800 ${sz}px ${FONT}`;}
+  ctx.fillStyle='#141b29';ctx.fillText(wTop,1194,68);
+  if(ok&&W.sub){
+   ctx.font=`600 18px ${FONT}`;ctx.fillStyle='#5c6b80';ctx.fillText(W.sub,1194,100);
+  }
+ }
+
+ // 상단 마스터 시계
+ ctx.font=`800 66px ${FONT}`;ctx.fillStyle='#141b29';ctx.textAlign='left';
+ const colon=(d.getMilliseconds()<500||!ANIM)?':':' ';
+ ctx.fillText(z(d.getHours())+colon+z(d.getMinutes()),1574,80);
+ ctx.font=`800 32px ${FONT}`;ctx.fillStyle='#0068b7';ctx.textAlign='right';
+ ctx.fillText(z(d.getSeconds()),1876,80);
+ ctx.font=`700 19px ${FONT}`;ctx.fillStyle='#5c6b80';ctx.textAlign='left';
+ const dow='일월화수목금토'[d.getDay()];
+ ctx.fillText(`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} (${dow})`,1576,114);
+
+ // ---- 2. 중앙 노선 선로 화살표 & 주행 신칸센 ----
+ ctx.fillStyle='#00a650';rrPath(ctx,94,205,1732,12,6);ctx.fill();
+ const chevShift=(nSec*(40+peak*2.1))%44;
+ ctx.fillStyle='#a8f0c8';
+ for(let cx=110+chevShift;cx<1810;cx+=44){
+  if(STATIONS.some(st=>Math.abs(cx-(st.x+st.w*0.5))<84))continue;
+  ctx.beginPath();ctx.moveTo(cx-6,207);ctx.lineTo(cx+4,211);ctx.lineTo(cx-6,215);ctx.closePath();ctx.fill();
+ }
+ // 선로 위 역명 뱃지 (트랙을 덮도록 뒤에 그린다)
+ STATIONS.forEach(st=>{
+  const cx=st.x+st.w*0.5;
+  ctx.fillStyle='#ffffff';ctx.strokeStyle=st.col;ctx.lineWidth=4;
+  rrPath(ctx,cx-82,184,164,54,12);ctx.fill();ctx.stroke();
+  ctx.fillStyle=st.col;rrPath(ctx,cx-70,195,56,32,6);ctx.fill();
+  ctx.font=`800 15px ${FONT}`;ctx.fillStyle='#ffffff';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(st.code,cx-42,211);
+  ctx.font=`800 22px ${FONT}`;ctx.fillStyle='#141b29';ctx.textAlign='left';
+  ctx.fillText(st.name,cx-4,211);
+ });
+ // 선로 위 주행하는 신칸센 미니 아이콘
+ const trP=(nSec*(0.055+peak*0.0014))%1;
+ drawBulletIcon(130+trP*1660,173);
+
+ // ---- 3. 4개 역 카드 (CPU / GPU / VRAM / RAM) ----
+ const drawCard=(idx,loadVal,badgeTxt,badgeHot,barVal,footL,footR)=>{
+  const st=STATIONS[idx],x=st.x,w=st.w;
+  ctx.font=`800 64px ${FONT}`;ctx.fillStyle='#141b29';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(Number.isFinite(loadVal)?Math.round(loadVal)+'%':'--%',x+24,334);
+
+  // 우측 온도/용량 알약
+  ctx.font=`800 22px ${FONT}`;
+  const bw=Math.max(112,ctx.measureText(badgeTxt).width+30);
+  ctx.fillStyle=badgeHot?'#fde8ec':'#eef2f8';
+  ctx.strokeStyle=badgeHot?'#e6002d':'#cfd9e6';ctx.lineWidth=1.5;
+  rrPath(ctx,x+w-22-bw,288,bw,44,10);ctx.fill();ctx.stroke();
+  ctx.fillStyle=badgeHot?'#d90429':'#1e293b';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(badgeTxt,x+w-22-bw*0.5,310);
+
+  // 수평 부하 게이지
+  ctx.fillStyle='#e4ebf3';rrPath(ctx,x+24,364,w-48,18,9);ctx.fill();
+  const fPct=clamp((barVal||0)/100,0,1);
+  if(fPct>0.01){
+   ctx.fillStyle=badgeHot?'#e6002d':st.col;
+   rrPath(ctx,x+24,364,Math.max(18,(w-48)*fPct),18,9);ctx.fill();
+  }
+  ctx.font=`700 18px ${FONT}`;ctx.fillStyle='#4b596e';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(footL,x+24,452);
+  ctx.textAlign='right';
+  ctx.fillText(footR,x+w-24,452);
+ };
+
+ drawCard(0,D.CPULOAD, Number.isFinite(D.CPUTEMP)?Math.round(D.CPUTEMP)+'°C':'--', (D.CPUTEMP||0)>=85, S.CPULOAD,
+  `${Number.isFinite(D.CPUCLOCK)?Math.round(D.CPUCLOCK):'--'} MHz`, `${Number.isFinite(D.CPUPWR)?Math.round(D.CPUPWR):'--'} W`);
+
+ const gBadge=`${Number.isFinite(D.GPUTEMP)?Math.round(D.GPUTEMP):'--'}° / ${Number.isFinite(D.HOT)?Math.round(D.HOT):'--'}°`;
+ drawCard(1,D.GPULOAD, gBadge, (D.HOT||0)>=90, S.GPULOAD,
+  `${Number.isFinite(D.GPUCLOCK)?Math.round(D.GPUCLOCK):'--'} MHz · TDP ${Number.isFinite(D.TDP)?Math.round(D.TDP):'--'}%`, `${Number.isFinite(D.GPUPWR)?Math.round(D.GPUPWR):'--'} W`);
+
+ // VRAM (로드% 주 / 온도°C 부)
+ drawCard(2,D.VLOAD, Number.isFinite(D.VTEMP)?Math.round(D.VTEMP)+'°C':'--', (D.VTEMP||0)>=95, S.VLOAD,
+  `${Number.isFinite(D.VUSED)?(D.VUSED/1024).toFixed(1):'--'} / ${(CFG.vram/1024).toFixed(1)} GB`, `${Number.isFinite(D.GPUMCLK)?Math.round(D.GPUMCLK):'--'} MHz`);
+
+ drawCard(3,D.RAMLOAD, `${Number.isFinite(D.RUSED)?(D.RUSED/1024).toFixed(1):'--'} / ${(CFG.ram/1024).toFixed(1)} GB`, false, S.RAMLOAD,
+  `여유 ${Number.isFinite(D.RFREE)?(D.RFREE/1024).toFixed(1):'--'} GB`, `${Number.isFinite(D.MEMCLK)?Math.round(D.MEMCLK):'--'} MHz`);
+
+ // ---- 4. 하단 좌측: 6량 스토리지 혼잡도 열차 ----
+ const N=6,carW=166,gap=10,sx=64,cy=546,ch=74;
+ for(let i=0;i<N;i++){
+  const cx=sx+i*(carW+gap),drv=ARR.drives[i],pct=drv?clamp(drv[1],0,100):0,lbl=drv?`${drv[0]}:`:`${i+1}호`;
+  const col=!drv?'#94a3b8':pct>=90?'#e6002d':pct>=70?'#f39c12':'#00a650';
+  // 연결기
+  if(i>0){ctx.fillStyle='#64748b';ctx.fillRect(cx-gap,cy+34,gap,8);}
+  // 팬터그래프 (3호차)
+  if(i===2){ctx.strokeStyle='#64748b';ctx.lineWidth=2.5;ctx.beginPath();ctx.moveTo(cx+68,cy);ctx.lineTo(cx+83,cy-10);ctx.lineTo(cx+98,cy);ctx.stroke();ctx.beginPath();ctx.moveTo(cx+72,cy-10);ctx.lineTo(cx+94,cy-10);ctx.stroke();}
+
+  // 대차 바퀴
+  ctx.fillStyle='#334155';ctx.beginPath();ctx.arc(cx+34,cy+ch+6,6,0,Math.PI*2);ctx.arc(cx+carW-34,cy+ch+6,6,0,Math.PI*2);ctx.fill();
+
+  // 열차 차체 (1호차 선두 / 6호차 후미 유선형)
+  ctx.fillStyle='#f8fafc';ctx.strokeStyle=col;ctx.lineWidth=3;
+  ctx.beginPath();
+  if(i===0){
+   ctx.moveTo(cx+34,cy);ctx.lineTo(cx+carW-6,cy);ctx.quadraticCurveTo(cx+carW,cy,cx+carW,cy+6);
+   ctx.lineTo(cx+carW,cy+ch-6);ctx.quadraticCurveTo(cx+carW,cy+ch,cx+carW-6,cy+ch);
+   ctx.lineTo(cx+6,cy+ch);ctx.quadraticCurveTo(cx-6,cy+ch,cx+6,cy+28);ctx.quadraticCurveTo(cx+18,cy+4,cx+34,cy);
+  }else if(i===N-1){
+   ctx.moveTo(cx+6,cy);ctx.lineTo(cx+carW-34,cy);ctx.quadraticCurveTo(cx+carW-18,cy+4,cx+carW-6,cy+28);
+   ctx.quadraticCurveTo(cx+carW+6,cy+ch,cx+carW-6,cy+ch);
+   ctx.lineTo(cx+6,cy+ch);ctx.quadraticCurveTo(cx,cy+ch,cx,cy+ch-6);ctx.lineTo(cx,cy+6);ctx.quadraticCurveTo(cx,cy,cx+6,cy);
+  }else{
+   rrPath(ctx,cx,cy,carW,ch,8);
+  }
+  ctx.fill();ctx.stroke();
+
+  // 차체 하단 혼잡도 컬러 띠 & 비율 바
+  ctx.fillStyle=col;ctx.fillRect(cx+(i===0?14:6),cy+ch-11,carW-(i===0||i===N-1?20:12),6);
+  ctx.font=`800 18px ${FONT}`;ctx.fillStyle='#141b29';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(lbl,cx+(i===0?26:16),cy+30);
+  ctx.font=`800 26px ${FONT}`;ctx.fillStyle=col;ctx.textAlign='right';
+  ctx.fillText(drv?Math.round(pct)+'%':'--',cx+carW-(i===N-1?22:14),cy+54);
+ }
+
+ // ---- 5. 하단 우측: 객실 환경 2x2 ----
+ const cf=Number.isFinite(D.CPUFAN)?Math.round(D.CPUFAN):'--';
+ const f1=Number.isFinite(D.FAN1)?Math.round(D.FAN1):'--';
+ const ssd=Number.isFinite(D.HDDTEMP)?Math.round(D.HDDTEMP)+'°':'--';
+ const vrm=Number.isFinite(D.VRM)?Math.round(D.VRM)+'°':'--';
+ const brd=Number.isFinite(D.BOARD)?Math.round(D.BOARD)+'°':'--';
+ const dn=Number.isFinite(D.DOWN)?Math.round(D.DOWN):'--';
+ const up=Number.isFinite(D.UP)?Math.round(D.UP):'--';
+
+ const cell=(lbl,val,x,y,col='#141b29')=>{
+  ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(lbl,x,y);
+  ctx.font=`800 22px ${FONT}`;ctx.fillStyle=col;ctx.fillText(val,x,y+26);
+ };
+ cell('공조 팬 (CPU / CASE)',`${cf} / ${f1} RPM`,1182,552);
+ cell('주요 온도 (SSD / VRM / BRD)',`${ssd}  ·  ${vrm}  ·  ${brd}`,1540,552);
+ cell('네트워크 (DOWN / UP)',`↓ ${dn}  ·  ↑ ${up} KB/s`,1182,610,'#0068b7');
+ cell('열차 운행 시간 (UPTIME)',TXT.uptime||'--',1540,610,'#00a650');
+
+ // ---- 6. 최하단 안내 자막 스크롤 ----
+ const msg=`이번 역은 PC 텔레메트리 순환선  ·  CPU ${Number.isFinite(D.CPULOAD)?Math.round(D.CPULOAD):'--'}% (${Number.isFinite(D.CPUTEMP)?Math.round(D.CPUTEMP):'--'}°C)  ·  GPU ${Number.isFinite(D.GPULOAD)?Math.round(D.GPULOAD):'--'}% (CORE ${Number.isFinite(D.GPUTEMP)?Math.round(D.GPUTEMP):'--'}°C)  ·  VRAM ${Number.isFinite(D.VLOAD)?Math.round(D.VLOAD):'--'}% (${Number.isFinite(D.VTEMP)?Math.round(D.VTEMP):'--'}°C)  ·  RAM ${Number.isFinite(D.RAMLOAD)?Math.round(D.RAMLOAD):'--'}%  ·  디스크 I/O R ${Number.isFinite(D.DREAD)?D.DREAD:'--'} / W ${Number.isFinite(D.DWRITE)?D.DWRITE:'--'} MB/s  ·  행복하고 쾌적한 컴퓨팅 되시기 바랍니다.`;
+ ctx.save();
+ ctx.beginPath();ctx.rect(182,670,1712,48);ctx.clip();
+ ctx.font=`700 20px ${FONT}`;ctx.fillStyle='#eef4ff';ctx.textAlign='left';ctx.textBaseline='middle';
+ const mw=ctx.measureText(msg).width;
+ if(ANIM) tickX-=dt*115;
+ if(tickX<-mw-80) tickX=1920;
+ ctx.fillText(msg,ANIM?tickX:200,694);
+ ctx.restore();
+}
+
+function loop(now){
+ requestAnimationFrame(loop);
+ if(now-lastDraw<1000/CFG.fps-5)return;
+ const dt=Math.min(0.1,(now-lastDraw)/1000)||0.033;
+ lastDraw=now;
+ const q=clamp((now-t0)/1000,0,1),e=1-Math.pow(1-Math.min(1,q*1.15),3);
+ for(const k in TO)S[k]=Number.isFinite(TO[k])?FROM[k]+(TO[k]-FROM[k])*e:NaN;
+ drawFrame(now,dt);
+}
+
+drawFrame(performance.now(),0.033);
+if(ANIM)requestAnimationFrame(loop);
+</script>
+</body>
+</html>

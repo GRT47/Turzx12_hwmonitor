@@ -1,0 +1,8 @@
+{
+  "name": "열차 · 신칸센 LCD",
+  "entry": "index.html",
+  "preview": "preview.png",
+  "order": 120,
+  "photo": false,
+  "description": "열차 객실 상단 초광각 LCD · 실시간 주행 노선도 & 6량 스토리지 혼잡도"
+}

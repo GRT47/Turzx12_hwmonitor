@@ -1,0 +1,8 @@
+{
+  "name": "생체 심전도 ECG",
+  "entry": "index.html",
+  "preview": "preview.png",
+  "order": 140,
+  "photo": false,
+  "description": "부하에 따라 심박수와 4채널 메디컬 파형이 실시간으로 뛰는 ICU 바이탈 모니터"
+}

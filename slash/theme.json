@@ -1,0 +1,8 @@
+{
+  "name": "키네틱 슬래시",
+  "entry": "theme.js",
+  "preview": "preview.png",
+  "order": 80,
+  "photo": false,
+  "description": "전면 7.6° 사선 분할 블레이드 · 에디토리얼 컬러 블로킹 레이아웃"
+}

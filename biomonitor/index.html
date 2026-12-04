@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>ICU Biomonitor ECG Telemetry</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#04070b}
+  canvas{position:absolute;left:0;top:0;width:1920px;height:720px;transform-origin:0 0;display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="720"></canvas>
+<script>
+const CFG=Object.assign({theme:'biomonitor',fps:30,rotate:90,vram:10240,ram:32690,number_interval:2,smooth:.4,animate:true,weather:true},window.CFG||{});
+const cv=document.getElementById('c');
+cv.style.transform=CFG.rotate===270?'translate(0,1920px) rotate(-90deg)':CFG.rotate===90?'translate(720px,0) rotate(90deg)':'';
+const ctx=cv.getContext('2d',{alpha:false});
+
+const FONT='"Segoe UI","Malgun Gothic",sans-serif';
+const MONO='"Consolas","Cascadia Mono","Segoe UI",monospace';
+const KEYS=['CPULOAD','CPUTEMP','CPUCLOCK','CPUPWR','CPUFAN','GPULOAD','GPUTEMP','HOT','GPUPWR','GPUCLOCK','TDP','VLOAD','VTEMP','VUSED','GPUMCLK','RAMLOAD','RUSED','RFREE','MEMCLK','FAN1','HDDTEMP','VRM','BOARD','DOWN','UP'];
+const STEP={CPULOAD:[1,2],GPULOAD:[1,2],VLOAD:[1,1],RAMLOAD:[1,1],CPUTEMP:[1,1],GPUTEMP:[1,1],HOT:[1,1],VTEMP:[1,1],HDDTEMP:[1,1],VRM:[1,1],BOARD:[1,1],CPUCLOCK:[50,60],GPUCLOCK:[15,20],CPUPWR:[1,2],GPUPWR:[1,2],TDP:[1,2],CPUFAN:[10,20],FAN1:[10,20],VUSED:[10,30],RUSED:[10,50],RFREE:[10,50],MEMCLK:[1,10],GPUMCLK:[1,10],DOWN:[1,1],UP:[1,1]};
+const S={},E={},D={},FROM={},TO={};
+const W={temp:null,code:null,day:true,text:'',sub:'',city:''};
+const ARR={drives:[]},TXT={uptime:'--'};
+let ANIM=CFG.animate!==false,t0=performance.now(),lastNum=-1e9,first=true,lastDraw=0,prevT=performance.now();
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const WTXT=c=>c<=1?'맑음':c===2?'구름 조금':c===3?'흐림':c<=48?'안개':c<=57?'이슬비':c<=67?'비':c<=77?'눈':c<=82?'소나기':c<=86?'눈':'뇌우';
+
+function rrPath(g,x,y,w,h,r){
+ g.beginPath();g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);
+ g.lineTo(x+w,y+h-r);g.arcTo(x+w,y+h,x+w-r,y+h,r);
+ g.lineTo(x+r,y+h);g.arcTo(x,y+h,x,y+h-r,r);
+ g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.closePath();
+}
+
+// ---- 4채널 메디컬 파형 설정 ----
+const CHANNELS=[
+ {id:'ecg',  y:92,  h:123, col:'#00f068', dim:'rgba(0,240,104,0.22)', glow:'rgba(0,240,104,0.45)', lead:'II · CPU ECG',    cal:'1.0 mV   25 mm/s'},
+ {id:'pleth',y:225, h:123, col:'#00d8ff', dim:'rgba(0,216,255,0.22)', glow:'rgba(0,216,255,0.45)', lead:'SpO2 · GPU PLETH', cal:'PLETH · THERMAL'},
+ {id:'art',  y:358, h:123, col:'#c47dff', dim:'rgba(196,125,255,0.22)',glow:'rgba(196,125,255,0.45)',lead:'ART · VRAM LOAD',  cal:'MEM BUS · LOAD'},
+ {id:'resp', y:491, h:123, col:'#ffd43b', dim:'rgba(255,212,59,0.22)', glow:'rgba(255,212,59,0.45)', lead:'RESP · RAM / NET', cal:'IMPEDANCE · I/O'}
+];
+
+const TX0=28,TX1=1348,N_SAMP=330,DX=(TX1-TX0)/(N_SAMP-1),GAP=14,SWEEP_RATE=64;
+const BUFS=CHANNELS.map(()=>new Float32Array(N_SAMP));
+const PHASES=[0,0.22,0.48,0.1];
+let headF=240,lastIdx=240,ecgPulse=0,lastBeatPhase=0;
+
+function synthSample(chIdx,p,dtSample){
+ const cpu=clamp((S.CPULOAD||0)/100,0,1);
+ const gpu=clamp((S.GPULOAD||0)/100,0,1);
+ const vram=clamp((S.VLOAD||0)/100,0,1);
+ const ram=clamp((S.RAMLOAD||0)/100,0,1);
+ const netLog=clamp(Math.log10(1+(S.DOWN||0)+(S.UP||0))/4.2,0,1);
+ if(chIdx===0){
+  // 수학적 P-QRS-T 심전도 파형 (-0.32 .. +1.0)
+  const g=(c,s,a)=>a*Math.exp(-((p-c)*(p-c))/(2*s*s));
+  const amp=0.72+0.28*cpu;
+  const pqrst=g(0.16,0.026,0.14)+g(0.275,0.0085,-0.16)+g(0.305,0.0095,0.96*amp)+g(0.335,0.009,-0.25)+g(0.52,0.044,0.24);
+  return clamp(pqrst,-0.36,1.0);
+ }
+ if(chIdx===1){
+  // SpO2 동맥 맥파 + Dicrotic Notch
+  const amp=0.45+0.55*gpu;
+  const sys=Math.exp(-Math.pow((p-0.23)/0.088,2));
+  const dic=0.48*Math.exp(-Math.pow((p-0.46)/0.115,2));
+  const w=(sys+dic)*1.12-0.36;
+  return clamp(w*amp,-0.6,0.92);
+ }
+ if(chIdx===2){
+  // ART 동맥압 스타일 파형 (VRAM 로드 연동)
+  const amp=0.46+0.54*vram;
+  const base=(vram-0.35)*0.32;
+  const s1=Math.exp(-Math.pow((p-0.21)/0.082,2));
+  const s2=0.52*Math.exp(-Math.pow((p-0.43)/0.125,2));
+  const s3=0.14*Math.sin(p*Math.PI*2);
+  return clamp(base+((s1+s2)*1.08+s3-0.36)*amp,-0.65,0.95);
+ }
+ // RESP 호흡 파형 + 네트워크 미세 리플
+ const respAmp=0.45+0.50*ram;
+ const wave=0.76*Math.sin(p*Math.PI*2)+0.16*Math.sin(p*Math.PI*4-0.6);
+ const ripple=(0.015+0.075*netLog)*Math.sin(p*Math.PI*12+dtSample*2.5);
+ return clamp(wave*respAmp+ripple,-0.88,0.88);
+}
+
+// 초기 파형 버퍼 프리필 (첫 프레임 및 정적 캡처에서도 즉시 풍부한 4채널 파형 표시)
+(function prefillBuffers(){
+ const sampleDt=1/SWEEP_RATE;
+ for(let i=0;i<=headF;i++){
+  const rates=[58/60, 54/60, 0.95, 0.36];
+  for(let c=0;c<4;c++){
+   PHASES[c]=(PHASES[c]+rates[c]*sampleDt)%1;
+   BUFS[c][i]=synthSample(c,PHASES[c],i*0.3);
+  }
+ }
+ lastIdx=headF;
+})();
+
+// ---- 정적 ICU 배경 베이크 ----
+const bgCv=document.createElement('canvas');bgCv.width=1920;bgCv.height=720;
+(function bakeBG(){
+ const b=bgCv.getContext('2d');
+ b.fillStyle='#04070b';b.fillRect(0,0,1920,720);
+
+ // 상단 헤더 바
+ b.fillStyle='#0a1019';b.fillRect(0,0,1920,80);
+ b.fillStyle='#1d2d40';b.fillRect(0,79,1920,2);
+
+ // 좌측 Bed ID 박스
+ b.fillStyle='#060c13';b.strokeStyle='#1b2c3f';b.lineWidth=1.5;
+ rrPath(b,20,14,236,52,8);b.fill();b.stroke();
+ b.fillStyle='#00f068';rrPath(b,20,14,6,52,3);b.fill();
+ b.font=`700 13px ${FONT}`;b.fillStyle='#67829c';b.textAlign='left';b.textBaseline='alphabetic';
+ b.fillText('BED-01 · ICU TELEMETRY',36,33);
+ b.font=`800 20px ${FONT}`;b.fillStyle='#eaf2fa';
+ b.fillText('PC VITAL MONITOR',36,57);
+
+ // 상단 구분선
+ b.fillStyle='#1a2a3b';
+ b.fillRect(1162,16,1.5,48);
+ b.fillRect(1470,16,1.5,48);
+ b.font=`700 12px ${FONT}`;b.fillStyle='#67829c';
+ b.fillText('MON TIME · UPTIME',1180,31);
+
+ // 4채널 파형 영역 & 우측 수치 카드
+ CHANNELS.forEach(ch=>{
+  // 좌측 오실로스코프 패널
+  b.fillStyle='#050a0f';b.strokeStyle='#132231';b.lineWidth=1.5;
+  rrPath(b,20,ch.y,1340,ch.h,8);b.fill();b.stroke();
+
+  // ECG 밀리미터 그리드 (클립 내부)
+  b.save();
+  rrPath(b,21,ch.y+1,1338,ch.h-2,7);b.clip();
+  b.strokeStyle='rgba(110,165,195,0.04)';b.lineWidth=1;
+  b.beginPath();
+  for(let gx=20+12;gx<1360;gx+=12){b.moveTo(gx,ch.y);b.lineTo(gx,ch.y+ch.h);}
+  for(let gy=ch.y+12;gy<ch.y+ch.h;gy+=12){b.moveTo(20,gy);b.lineTo(1360,gy);}
+  b.stroke();
+  b.strokeStyle='rgba(110,165,195,0.09)';b.lineWidth=1;
+  b.beginPath();
+  for(let gx=20+60;gx<1360;gx+=60){b.moveTo(gx,ch.y);b.lineTo(gx,ch.y+ch.h);}
+  for(let gy=ch.y+60;gy<ch.y+ch.h;gy+=60){b.moveTo(20,gy);b.lineTo(1360,gy);}
+  b.stroke();
+
+  // 중앙 기준선
+  const midY=ch.y+74;
+  b.setLineDash([4,6]);b.strokeStyle='rgba(140,190,220,0.12)';
+  b.beginPath();b.moveTo(28,midY);b.lineTo(1348,midY);b.stroke();
+  b.setLineDash([]);
+  b.restore();
+
+  // 상단 리드 라벨 및 교정 표기
+  b.fillStyle=ch.col;rrPath(b,32,ch.y+10,4,16,2);b.fill();
+  b.font=`800 15px ${FONT}`;b.fillStyle=ch.col;b.textAlign='left';b.textBaseline='alphabetic';
+  b.fillText(ch.lead,44,ch.y+23);
+  b.font=`600 12px ${MONO}`;b.fillStyle='#59738c';b.textAlign='right';
+  b.fillText(ch.cal,1346,ch.y+23);
+
+  // 우측 바이탈 카드
+  b.fillStyle='#080f18';b.strokeStyle='#182a3d';b.lineWidth=1.5;
+  rrPath(b,1374,ch.y,526,ch.h,8);b.fill();b.stroke();
+  b.fillStyle=ch.col;rrPath(b,1374,ch.y,5,ch.h,3);b.fill();
+ });
+
+ // 하단 소프트키 파라미터 바 (4블록)
+ const botBoxes=[
+  {x:20,w:400,t:'VENTILATION · COOLING FANS'},
+  {x:432,w:410,t:'CORE PROBES · SSD / VRM / BOARD'},
+  {x:854,w:430,t:'DATA LINK · NETWORK I/O'},
+  {x:1296,w:604,t:'STORAGE ARCHIVE · DRIVES'}
+ ];
+ botBoxes.forEach(bx=>{
+  b.fillStyle='#09111b';b.strokeStyle='#18293b';b.lineWidth=1.5;
+  rrPath(b,bx.x,626,bx.w,80,8);b.fill();b.stroke();
+  b.font=`700 12px ${FONT}`;b.fillStyle='#627b94';b.textAlign='left';
+  b.fillText(bx.t,bx.x+16,646);
+ });
+})();
+
+// ---- 센서 수신 ----
+function calmNumbers(now){
+ const all=now-lastNum>=CFG.number_interval*1000-60;if(all)lastNum=now;
+ for(const k of KEYS){
+  const e=E[k];if(!Number.isFinite(e)){D[k]=NaN;continue}
+  const [u,dz]=STEP[k];if(!Number.isFinite(D[k])){D[k]=Math.round(e/u)*u;continue}
+  if(!all)continue;
+  const net=k==='DOWN'||k==='UP',unit=net&&e>=1000?10:u;
+  if(Math.abs(e-D[k])>=(net?Math.max(dz,D[k]*0.05):dz)||((k.endsWith('LOAD')||k==='HOT')&&(e<0.5||e>99.4)))
+   D[k]=Math.round(e/unit)*unit;
+ }
+}
+window.feed=function(d){
+ if(!d||typeof d!=='object')return;
+ if(Array.isArray(d.drives))ARR.drives=d.drives;
+ if(d.uptime)TXT.uptime=d.uptime;
+ Object.assign(FROM,S);
+ for(const k of KEYS){
+  const v=Number.isFinite(d[k])?d[k]:NaN;
+  if(!Number.isFinite(FROM[k]))FROM[k]=first?0:v;
+  E[k]=Number.isFinite(v)?(Number.isFinite(E[k])?E[k]+(v-E[k])*CFG.smooth:v):NaN;
+  TO[k]=E[k];
+ }
+ first=false;t0=performance.now();calmNumbers(t0);
+ if(!ANIM){for(const k of KEYS)S[k]=TO[k];drawFrame(t0);}
+};
+window.setWeather=function(w){if(w&&typeof w==='object')Object.assign(W,w);};
+
+function drawWeatherIcon(cx,cy,code,day,nSec){
+ ctx.save();ctx.translate(cx,cy);
+ const rot=nSec*0.45,sw=Math.sin(nSec*1.2);
+ const sun=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(rot);
+  ctx.fillStyle='#ffd43b';ctx.beginPath();ctx.arc(0,0,9.5,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#ffd43b';ctx.lineWidth=2.6;ctx.lineCap='round';
+  for(let i=0;i<8;i++){const a=i*Math.PI/4;ctx.beginPath();ctx.moveTo(Math.cos(a)*13,Math.sin(a)*13);ctx.lineTo(Math.cos(a)*18.5,Math.sin(a)*18.5);ctx.stroke()}
+  ctx.restore();
+ };
+ const moon=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(sw*0.08);
+  ctx.fillStyle='#7cc6ff';ctx.beginPath();ctx.arc(0,0,12,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#0a1019';ctx.beginPath();ctx.arc(4.5,-3.5,10,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+ };
+ const cloud=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox+sw*1.5,oy);ctx.scale(sc,sc);
+  ctx.fillStyle='#9db4cc';
+  ctx.beginPath();ctx.arc(-8,2,8.5,0,Math.PI*2);ctx.arc(1,-3,10.5,0,Math.PI*2);ctx.arc(10,3,8,0,Math.PI*2);ctx.fillRect(-9,2,20,8.5);ctx.fill();
+  ctx.restore();
+ };
+ if(code<=1){day?sun(0,0,1):moon(0,0,1)}
+ else if(code===2){day?sun(8,-6,0.68):moon(8,-6,0.72);cloud(-2,3,0.92)}
+ else if(code===3){cloud(0,2,1)}
+ else if(code<=48){cloud(0,-4,0.9);ctx.strokeStyle='#7a94ad';ctx.lineWidth=2.5;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(-11,9);ctx.lineTo(11,9);ctx.moveTo(-8,14);ctx.lineTo(12,14);ctx.stroke()}
+ else if(code<=67||(code>=80&&code<=82)){cloud(0,-4,0.9);ctx.strokeStyle='#00d8ff';ctx.lineWidth=2.5;ctx.lineCap='round';const ph=(nSec*1.8)%1;[-7,1,9].forEach(rx=>{ctx.beginPath();ctx.moveTo(rx-ph*2,7+ph*7);ctx.lineTo(rx-3-ph*2,14+ph*7);ctx.stroke()})}
+ else if(code<=86){cloud(0,-4,0.9);ctx.fillStyle='#a8dcff';const ph=(nSec*0.9)%1;[-8,0,9].forEach((sx,i)=>{ctx.beginPath();ctx.arc(sx+Math.sin(nSec*2+i)*1.5,9+((ph+i*0.33)%1)*9,2.2,0,Math.PI*2);ctx.fill()})}
+ else{cloud(0,-4,0.9);ctx.fillStyle='#ffd43b';ctx.beginPath();ctx.moveTo(1,3);ctx.lineTo(-5,13);ctx.lineTo(0,13);ctx.lineTo(-3,21);ctx.lineTo(7,10);ctx.lineTo(2,10);ctx.closePath();ctx.fill()}
+ ctx.restore();
+}
+
+function drawHeart(cx,cy,scale,col){
+ ctx.save();ctx.translate(cx,cy);ctx.scale(scale,scale);
+ ctx.fillStyle=col;
+ ctx.beginPath();
+ ctx.moveTo(0,6);
+ ctx.bezierCurveTo(-1,-1,-9,-3,-9,3);
+ ctx.bezierCurveTo(-9,8,-2,12,0,15);
+ ctx.bezierCurveTo(2,12,9,8,9,3);
+ ctx.bezierCurveTo(9,-3,1,-1,0,6);
+ ctx.fill();ctx.restore();
+}
+
+function advanceWaveforms(dt){
+ const cpu=clamp((S.CPULOAD||0)/100,0,1);
+ const gpu=clamp((S.GPULOAD||0)/100,0,1);
+ const vram=clamp((S.VLOAD||0)/100,0,1);
+ const ram=clamp((S.RAMLOAD||0)/100,0,1);
+ const bpm=58+cpu*107;
+ const gpuBpm=54+gpu*96;
+ const artRate=0.72+vram*1.15;
+ const respRate=0.28+ram*0.52;
+ const rates=[bpm/60, gpuBpm/60, artRate, respRate];
+
+ const steps=headF+dt*SWEEP_RATE;
+ const nextIdx=Math.floor(steps)%N_SAMP;
+ const sampleDt=1/SWEEP_RATE;
+ let count=(nextIdx-lastIdx+N_SAMP)%N_SAMP;
+ if(count>40)count=40;
+ for(let s=1;s<=count;s++){
+  const idx=(lastIdx+s)%N_SAMP;
+  for(let c=0;c<4;c++){
+   const prevP=PHASES[c];
+   PHASES[c]=(PHASES[c]+rates[c]*sampleDt)%1;
+   if(c===0 && prevP<0.305 && PHASES[c]>=0.305) ecgPulse=1;
+   BUFS[c][idx]=synthSample(c,PHASES[c],steps*0.05);
+  }
+ }
+ headF=steps%N_SAMP;
+ lastIdx=nextIdx;
+ ecgPulse=Math.max(0,ecgPulse-dt*3.2);
+ return bpm;
+}
+
+function drawTrace(chIdx,col,dimCol,glowCol){
+ const ch=CHANNELS[chIdx],buf=BUFS[chIdx];
+ const yTop=ch.y+34,yBot=ch.y+ch.h-10;
+ const mid=chIdx===0?(ch.y+92):((yTop+yBot)*0.5);
+ const half=chIdx===0?56:((yBot-yTop)*0.5);
+ const toY=v=>clamp(mid-v*half,yTop,yBot);
+ const h=lastIdx;
+ const clearEnd=(h+GAP)%N_SAMP;
+
+ const drawSeg=(from,to)=>{
+  if(from>=to)return;
+  ctx.beginPath();
+  for(let i=from;i<=to;i++){
+   const px=TX0+i*DX,py=toY(buf[i]);
+   if(i===from)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+  }
+  ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.strokeStyle=dimCol;ctx.lineWidth=6.5;ctx.stroke();
+  ctx.strokeStyle=col;ctx.lineWidth=2.4;ctx.stroke();
+ };
+
+ if(clearEnd>h){
+  drawSeg(0,h);
+  drawSeg(clearEnd,N_SAMP-1);
+ }else{
+  drawSeg(clearEnd,h);
+ }
+
+ // 발광 스위프 펜 팁 (3중 링, shadowBlur 없음)
+ const hx=TX0+h*DX,hy=toY(buf[h]);
+ ctx.fillStyle=dimCol;ctx.beginPath();ctx.arc(hx,hy,10,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle=glowCol;ctx.beginPath();ctx.arc(hx,hy,5,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(hx,hy,2.6,0,Math.PI*2);ctx.fill();
+}
+
+function drawFrame(now){
+ const dt=clamp((now-prevT)*0.001,0.001,0.08);
+ prevT=now;
+ const nSec=now*0.001,d=new Date(),z=n=>String(n).padStart(2,'0');
+ const bpm=advanceWaveforms(ANIM?dt:0);
+
+ ctx.drawImage(bgCv,0,0);
+
+ // ---- 1. 상단 경보 배너 ----
+ const hot=(D.CPUTEMP||0)>=85||(D.HOT||0)>=90||(D.VTEMP||0)>=95;
+ const peak=Math.max(S.CPULOAD||0,S.GPULOAD||0);
+ const tachy=!hot && peak>=70;
+ const blink=Math.floor(now/360)%2===0;
+ const stBg=hot?(blink?'rgba(255,41,66,0.22)':'rgba(255,41,66,0.08)'):tachy?'rgba(255,190,46,0.13)':'rgba(0,240,104,0.10)';
+ const stBr=hot?'#ff2942':tachy?'#ffbe2e':'#00c858';
+ const stTxt=hot?'고열 경보 · HYPERTHERMIA ALARM':tachy?'빈맥 주의 · TACHYCARDIA LOAD':'정상 동율동 · NORMAL SINUS RHYTHM';
+ ctx.fillStyle=stBg;ctx.strokeStyle=stBr;ctx.lineWidth=1.5;
+ rrPath(ctx,274,14,452,52,8);ctx.fill();ctx.stroke();
+ ctx.fillStyle=stBr;ctx.beginPath();ctx.arc(298,40,6,0,Math.PI*2);ctx.fill();
+ ctx.font=`800 18px ${FONT}`;ctx.fillStyle=hot?'#ff98a4':tachy?'#ffd666':'#6bffae';ctx.textAlign='left';ctx.textBaseline='middle';
+ ctx.fillText(stTxt,316,40);
+
+ // ---- 2. 상단 날씨 & 업타임 & 마스터 시계 ----
+ if(CFG.weather!==false){
+  const ok=Number.isFinite(W.temp)&&Number.isFinite(W.code);
+  drawWeatherIcon(766,40,ok?W.code:0,W.day!==false,nSec);
+  const wTop=(W.city||'')+(ok?` ${W.text||WTXT(W.code)} · ${Math.round(W.temp)}°C`:' 날씨 대기 중');
+  let sz=21;ctx.font=`800 ${sz}px ${FONT}`;
+  while(sz>14&&ctx.measureText(wTop).width>340){sz--;ctx.font=`800 ${sz}px ${FONT}`;}
+  ctx.fillStyle='#eaf2fa';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(wTop,800,37);
+  if(ok&&W.sub){
+   ctx.font=`600 14px ${FONT}`;ctx.fillStyle='#7892ab';ctx.fillText(W.sub,800,59);
+  }
+ }
+ ctx.font=`700 24px ${FONT}`;ctx.fillStyle='#eaf2fa';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText(TXT.uptime||'--',1180,58);
+
+ // 우측 마스터 시계
+ const dow='일월화수목금토'[d.getDay()]+'요일';
+ ctx.font=`800 40px ${MONO}`;ctx.fillStyle='#eaf2fa';ctx.textAlign='right';
+ ctx.fillText(`${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`,1896,46);
+ ctx.font=`700 14px ${FONT}`;ctx.fillStyle='#7892ab';
+ ctx.fillText(`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} (${dow})`,1896,67);
+
+ // ---- 3. 4채널 스위프-이레이즈 파형 ----
+ const vHot=(D.VTEMP||0)>=95;
+ drawTrace(0,'#00f068','rgba(0,240,104,0.20)','rgba(0,240,104,0.52)');
+ drawTrace(1,'#00d8ff','rgba(0,216,255,0.20)','rgba(0,216,255,0.52)');
+ drawTrace(2,vHot?'#ff2e4c':'#c47dff',vHot?'rgba(255,46,76,0.22)':'rgba(196,125,255,0.20)',vHot?'rgba(255,46,76,0.55)':'rgba(196,125,255,0.52)');
+ drawTrace(3,'#ffd43b','rgba(255,212,59,0.20)','rgba(255,212,59,0.52)');
+
+ // ---- 4. 우측 바이탈 수치 카드 (4채널) ----
+ const drawVitalCard=(idx,cfg)=>{
+  const ch=CHANNELS[idx],rx=1374,ry=ch.y,rw=526,col=cfg.col||ch.col;
+  // 상단 헤더 행
+  ctx.font=`800 14px ${FONT}`;ctx.fillStyle=col;ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(cfg.title,rx+18,ry+24);
+  if(cfg.badge){
+   ctx.font=`800 14px ${MONO}`;ctx.fillStyle=cfg.badgeCol||'#d8e8f8';
+   ctx.fillText(cfg.badge,rx+cfg.badgeX,ry+24);
+  }
+  ctx.font=`700 13px ${MONO}`;ctx.fillStyle='#607a94';ctx.textAlign='right';
+  ctx.fillText(cfg.limit,rx+rw-18,ry+24);
+
+  // 좌측 메인 대형 수치 (%)
+  ctx.font=`800 62px ${FONT}`;ctx.fillStyle=cfg.hot?'#ff4d63':col;ctx.textAlign='left';
+  ctx.fillText(cfg.primary,rx+18,ry+96);
+
+  // 우측 보조 수치 (온도 / 용량)
+  ctx.font=`800 ${cfg.secSz||29}px ${FONT}`;ctx.fillStyle=cfg.hot?'#ff6b7d':'#eaf2fa';ctx.textAlign='right';
+  ctx.fillText(cfg.sec,rx+rw-18,ry+72);
+  ctx.font=`600 14px ${FONT}`;ctx.fillStyle='#89a3bd';
+  ctx.fillText(cfg.sub,rx+rw-18,ry+97);
+
+  // 하단 마이크로 게이지 바
+  ctx.fillStyle='#101c29';rrPath(ctx,rx+18,ry+109,rw-36,6,3);ctx.fill();
+  const pct=clamp((cfg.barVal||0)/100,0,1);
+  if(pct>0.01){
+   ctx.fillStyle=cfg.hot?'#ff2e4c':col;
+   rrPath(ctx,rx+18,ry+109,Math.max(8,(rw-36)*pct),6,3);ctx.fill();
+  }
+ };
+
+ // Ch0: CPU ECG + 실시간 심박수 BPM & 뛰는 하트
+ const cHot=(D.CPUTEMP||0)>=85;
+ drawHeart(1374+106,CHANNELS[0].y+10,0.82+ecgPulse*0.28,cHot?'#ff2e4c':'#00f068');
+ drawVitalCard(0,{
+  title:'HR · CPU',
+  badge:`${Math.round(bpm)} BPM`,badgeX:122,badgeCol:'#9affc5',
+  limit:'LIM < 85°C',
+  primary:Number.isFinite(D.CPULOAD)?Math.round(D.CPULOAD)+'%':'--%',
+  sec:Number.isFinite(D.CPUTEMP)?Math.round(D.CPUTEMP)+'°C':'--',
+  sub:`${Number.isFinite(D.CPUCLOCK)?Math.round(D.CPUCLOCK):'--'} MHz  ·  ${Number.isFinite(D.CPUPWR)?Math.round(D.CPUPWR):'--'} W`,
+  barVal:S.CPULOAD, hot:cHot
+ });
+
+ // Ch1: GPU Pleth
+ const gHot=(D.HOT||0)>=90;
+ drawVitalCard(1,{
+  title:`SpO2 · GPU`,
+  badge:`TDP ${Number.isFinite(D.TDP)?Math.round(D.TDP):'--'}%`,badgeX:122,badgeCol:'#9beeff',
+  limit:'HOT < 90°C',
+  primary:Number.isFinite(D.GPULOAD)?Math.round(D.GPULOAD)+'%':'--%',
+  sec:`${Number.isFinite(D.GPUTEMP)?Math.round(D.GPUTEMP):'--'}° / ${Number.isFinite(D.HOT)?Math.round(D.HOT):'--'}°`,secSz:27,
+  sub:`${Number.isFinite(D.GPUCLOCK)?Math.round(D.GPUCLOCK):'--'} MHz  ·  ${Number.isFinite(D.GPUPWR)?Math.round(D.GPUPWR):'--'} W`,
+  barVal:S.GPULOAD, hot:gHot
+ });
+
+ // Ch2: VRAM (로드율% 주 / 온도°C 부)
+ drawVitalCard(2,{
+  col:vHot?'#ff2e4c':'#c47dff',
+  title:'ART · VRAM LOAD',
+  limit:'LIM < 95°C',
+  primary:Number.isFinite(D.VLOAD)?Math.round(D.VLOAD)+'%':'--%',
+  sec:Number.isFinite(D.VTEMP)?Math.round(D.VTEMP)+'°C':'--',
+  sub:`${Number.isFinite(D.VUSED)?(D.VUSED/1024).toFixed(1):'--'} / ${(CFG.vram/1024).toFixed(1)} GB  ·  ${Number.isFinite(D.GPUMCLK)?Math.round(D.GPUMCLK):'--'} MHz`,
+  barVal:S.VLOAD, hot:vHot
+ });
+
+ // Ch3: RAM
+ drawVitalCard(3,{
+  title:'RESP · RAM',
+  limit:`CAP ${(CFG.ram/1024).toFixed(1)} GB`,
+  primary:Number.isFinite(D.RAMLOAD)?Math.round(D.RAMLOAD)+'%':'--%',
+  sec:`${Number.isFinite(D.RUSED)?(D.RUSED/1024).toFixed(1):'--'} / ${(CFG.ram/1024).toFixed(1)} GB`,secSz:24,
+  sub:`FREE ${Number.isFinite(D.RFREE)?(D.RFREE/1024).toFixed(1):'--'} GB  ·  ${Number.isFinite(D.MEMCLK)?Math.round(D.MEMCLK):'--'} MHz`,
+  barVal:S.RAMLOAD, hot:false
+ });
+
+ // ---- 5. 하단 파라미터 스트립 ----
+ // 팬
+ const cpuFanTxt=`CPU ${Number.isFinite(D.CPUFAN)?Math.round(D.CPUFAN):'--'}`;
+ const caseFanTxt=`CASE ${Number.isFinite(D.FAN1)?Math.round(D.FAN1):'--'}`;
+ ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.font=`800 22px ${FONT}`;ctx.fillStyle='#eaf2fa';
+ ctx.fillText(cpuFanTxt,36,684);
+ const cfW=ctx.measureText(cpuFanTxt).width;
+ ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#67829c';ctx.fillText('RPM',36+cfW+6,684);
+ ctx.font=`800 22px ${FONT}`;ctx.fillStyle='#9beeff';
+ ctx.fillText(caseFanTxt,214,684);
+ const sfW=ctx.measureText(caseFanTxt).width;
+ ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#67829c';ctx.fillText('RPM',214+sfW+6,684);
+
+ // 보조 온도 프로브
+ const ssd=Number.isFinite(D.HDDTEMP)?Math.round(D.HDDTEMP)+'°':'--';
+ const vrm=Number.isFinite(D.VRM)?Math.round(D.VRM)+'°':'--';
+ const brd=Number.isFinite(D.BOARD)?Math.round(D.BOARD)+'°':'--';
+ const probe=(x,lbl,val,vc='#eaf2fa')=>{
+  ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#67829c';ctx.textAlign='left';ctx.fillText(lbl,x,684);
+  ctx.font=`800 23px ${FONT}`;ctx.fillStyle=vc;ctx.fillText(val,x+44,684);
+ };
+ probe(448,'SSD',ssd,(D.HDDTEMP||0)>=70?'#ff4d63':'#00f068');
+ probe(578,'VRM',vrm,(D.VRM||0)>=90?'#ff4d63':'#ffd43b');
+ probe(710,'BRD',brd);
+
+ // 네트워크
+ ctx.font=`800 22px ${FONT}`;ctx.fillStyle='#00d8ff';ctx.textAlign='left';
+ ctx.fillText(`↓ ${Number.isFinite(D.DOWN)?Math.round(D.DOWN):'--'} KB/s`,870,684);
+ ctx.fillStyle='#00f068';
+ ctx.fillText(`↑ ${Number.isFinite(D.UP)?Math.round(D.UP):'--'} KB/s`,1076,684);
+
+ // 스토리지 드라이브 알약 (최대 6개)
+ const maxDrv=6,pw=86,pg=8,px0=1312;
+ for(let i=0;i<maxDrv;i++){
+  const px=px0+i*(pw+pg),drv=ARR.drives[i],pct=drv?clamp(drv[1],0,100):0;
+  const col=!drv?'#465c73':pct>=90?'#ff2e4c':pct>=70?'#ffd43b':'#00f068';
+  ctx.fillStyle='#0d1724';ctx.strokeStyle='#1d3044';ctx.lineWidth=1;
+  rrPath(ctx,px,656,pw,38,6);ctx.fill();ctx.stroke();
+  ctx.font=`800 14px ${FONT}`;ctx.fillStyle='#d2e2f2';ctx.textAlign='left';
+  ctx.fillText(drv?drv[0]+':':'--',px+8,678);
+  ctx.font=`800 15px ${FONT}`;ctx.fillStyle=col;ctx.textAlign='right';
+  ctx.fillText(drv?Math.round(pct)+'%':'--',px+pw-8,678);
+  ctx.fillStyle='#162433';rrPath(ctx,px+6,686,pw-12,4,2);ctx.fill();
+  if(drv&&pct>1){ctx.fillStyle=col;rrPath(ctx,px+6,686,Math.max(5,(pw-12)*pct/100),4,2);ctx.fill();}
+ }
+}
+
+function loop(now){
+ requestAnimationFrame(loop);
+ if(now-lastDraw<1000/CFG.fps-5)return;
+ lastDraw=now;
+ const q=clamp((now-t0)/1000,0,1),e=1-Math.pow(1-Math.min(1,q*1.15),3);
+ for(const k in TO)S[k]=Number.isFinite(TO[k])?FROM[k]+(TO[k]-FROM[k])*e:NaN;
+ drawFrame(now);
+}
+
+drawFrame(performance.now());
+if(ANIM)requestAnimationFrame(loop);
+</script>
+</body>
+</html>

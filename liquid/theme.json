@@ -1,0 +1,8 @@
+{
+  "name": "수랭 리퀴드 챔버",
+  "entry": "index.html",
+  "preview": "preview.png",
+  "order": 90,
+  "photo": false,
+  "description": "실시간 유체 파동·기포 물리 시뮬레이션 · 4연장 투명 수랭 탱크"
+}

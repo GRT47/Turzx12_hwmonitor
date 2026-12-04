@@ -1,0 +1,8 @@
+{
+  "name": "픽셀 RPG 퀘스트",
+  "entry": "index.html",
+  "preview": "preview.png",
+  "order": 100,
+  "photo": false,
+  "description": "날씨·낮밤이 변하는 16비트 도트 풍경 · 부하 연동 휴식/전투 RPG 씬"
+}

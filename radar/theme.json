@@ -1,0 +1,8 @@
+{
+  "name": "전술 레이더",
+  "entry": "theme.js",
+  "preview": "preview.png",
+  "order": 70,
+  "photo": false,
+  "description": "그린 포스포 CRT · 360° 회전 전술 레이더 & 4축 부하 벡터 HUD"
+}

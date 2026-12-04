@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Solari Split-Flap Departure Board</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#090a0d}
+  canvas{position:absolute;left:0;top:0;width:1920px;height:720px;transform-origin:0 0;display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="720"></canvas>
+<script>
+const CFG=Object.assign({theme:'splitflap',fps:30,rotate:90,vram:10240,ram:32690,number_interval:2,smooth:.4,animate:true,weather:true},window.CFG||{});
+const cv=document.getElementById('c');
+cv.style.transform=CFG.rotate===270?'translate(0,1920px) rotate(-90deg)':CFG.rotate===90?'translate(720px,0) rotate(90deg)':'';
+const ctx=cv.getContext('2d',{alpha:false});
+
+const FONT='"Bahnschrift","Segoe UI","Malgun Gothic",sans-serif';
+const UI_FONT='"Segoe UI","Malgun Gothic",sans-serif';
+const KEYS=['CPULOAD','CPUTEMP','CPUCLOCK','CPUPWR','CPUFAN','GPULOAD','GPUTEMP','HOT','GPUPWR','GPUCLOCK','TDP','VLOAD','VTEMP','VUSED','GPUMCLK','RAMLOAD','RUSED','RFREE','MEMCLK','FAN1','HDDTEMP','VRM','BOARD','DOWN','UP'];
+const STEP={CPULOAD:[1,2],GPULOAD:[1,2],VLOAD:[1,1],RAMLOAD:[1,1],CPUTEMP:[1,1],GPUTEMP:[1,1],HOT:[1,1],VTEMP:[1,1],HDDTEMP:[1,1],VRM:[1,1],BOARD:[1,1],CPUCLOCK:[50,60],GPUCLOCK:[15,20],CPUPWR:[1,2],GPUPWR:[1,2],TDP:[1,2],CPUFAN:[10,20],FAN1:[10,20],VUSED:[10,30],RUSED:[10,50],RFREE:[10,50],MEMCLK:[1,10],GPUMCLK:[1,10],DOWN:[1,1],UP:[1,1]};
+const S={},E={},D={},W={temp:null,code:null,day:true,text:'',sub:'',city:''},TXT={uptime:'--'};
+let ANIM=CFG.animate!==false,lastNum=-1e9,first=true,lastDraw=0;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const WTXT=c=>c<=1?'맑음':c===2?'구름 조금':c===3?'흐림':c<=48?'안개':c<=57?'이슬비':c<=67?'비':c<=77?'눈':c<=82?'소나기':c<=86?'눈':'뇌우';
+
+function rrPath(g,x,y,w,h,r){
+ g.beginPath();g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);
+ g.lineTo(x+w,y+h-r);g.arcTo(x+w,y+h,x+w-r,y+h,r);
+ g.lineTo(x+r,y+h);g.arcTo(x,y+h,x,y+h-r,r);
+ g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.closePath();
+}
+
+// ---- 색상 팔레트 ----
+const PAL={
+ dark:{top:'#20232b',bot:'#181a21',fg:'#f4f6fa'},
+ ylw: {top:'#f7cf36',bot:'#dfb51b',fg:'#111216'},
+ grn: {top:'#1ba85f',bot:'#14874b',fg:'#ffffff'},
+ amb: {top:'#eb9816',bot:'#c77c08',fg:'#111216'},
+ red: {top:'#e0283d',bot:'#b81c2e',fg:'#ffffff'},
+ cyn: {top:'#169ec9',bot:'#0e7da1',fg:'#ffffff'},
+ vio: {top:'#9b6aff',bot:'#7848de',fg:'#ffffff'},
+ off: {top:'#171920',bot:'#12141a',fg:'#343a47'}
+};
+
+// ---- 물리적 3D 스플릿-플랩 타일 ----
+class FlapTile{
+ constructor(x,y,w,h,fs,pal=PAL.dark){
+  this.x=x;this.y=y;this.w=w;this.h=h;this.fs=fs;
+  this.cur=' ';this.nxt=' ';this.curP=pal;this.nxtP=pal;
+  this.t=1;this.delay=0;this.dur=0.28;this.isBar=false;
+ }
+ set(ch,pal,delay=0){
+  if(ch===this.nxt&&pal===this.nxtP)return;
+  if(!ANIM){this.cur=this.nxt=ch;this.curP=this.nxtP=pal;this.t=1;return;}
+  if(this.t<1){this.cur=this.nxt;this.curP=this.nxtP;}
+  this.nxt=ch;this.nxtP=pal;this.t=0;this.delay=delay;
+ }
+ step(dt){
+  if(this.t>=1)return false;
+  if(this.delay>0){this.delay-=dt;return true;}
+  this.t=Math.min(1,this.t+dt/this.dur);
+  if(this.t>=1){this.cur=this.nxt;this.curP=this.nxtP;}
+  return true;
+ }
+ drawHalf(ch,pal,upper,sy,darkness){
+  const {x,y,w,h,fs}=this,hh=h*0.5,cy=y+hh;
+  ctx.save();
+  ctx.beginPath();
+  if(upper) ctx.rect(x,y,w,hh-1);
+  else ctx.rect(x,cy+1,w,hh-1);
+  ctx.clip();
+
+  ctx.translate(x+w*0.5,cy);
+  if(sy!==1) ctx.scale(1,Math.max(0.02,sy));
+  ctx.translate(-(x+w*0.5),-cy);
+
+  // 타일 면
+  ctx.fillStyle=upper?pal.top:pal.bot;
+  rrPath(ctx,x,y,w,h,5);ctx.fill();
+  ctx.strokeStyle='#07080b';ctx.lineWidth=1.5;rrPath(ctx,x+0.5,y+0.5,w-1,h-1,5);ctx.stroke();
+
+  // 게이지 카드 vs 문자/숫자
+  if(this.isBar){
+   const m=w*0.22;
+   ctx.fillStyle=pal===PAL.off?'#242833':'rgba(255,255,255,0.28)';
+   rrPath(ctx,x+m,y+10,w-2*m,h-20,3);ctx.fill();
+  }else if(ch!==' '){
+   ctx.font=`700 ${fs}px ${FONT}`;
+   ctx.textAlign='center';ctx.textBaseline='middle';
+   ctx.fillStyle=pal.fg;
+   ctx.fillText(ch,x+w*0.5,cy+1.5);
+  }
+  if(darkness>0){
+   ctx.fillStyle=`rgba(0,0,0,${darkness.toFixed(2)})`;
+   ctx.fillRect(x,y,w,h);
+  }
+  ctx.restore();
+ }
+ draw(){
+  const {x,y,w,h,t,cur,nxt,curP,nxtP}=this,hh=h*0.5,cy=y+hh;
+  if(t>=1||this.delay>0){
+   this.drawHalf(cur,curP,true,1,0);
+   this.drawHalf(cur,curP,false,1,0);
+  }else if(t<0.5){
+   const k=t/0.5,sy=Math.cos(k*Math.PI*0.5);
+   this.drawHalf(nxt,nxtP,true,1,0);
+   this.drawHalf(cur,curP,false,1,0);
+   this.drawHalf(cur,curP,true,sy,k*0.42);
+  }else{
+   const k=(t-0.5)/0.5,sy=Math.sin(k*Math.PI*0.5);
+   this.drawHalf(nxt,nxtP,true,1,0);
+   this.drawHalf(cur,curP,false,1,(1-k)*0.35);
+   this.drawHalf(nxt,nxtP,false,sy,(1-k)*0.22);
+  }
+  // 중앙 경첩 홈 + 좌우 핀
+  const slit=h<56?1.2:2;
+  ctx.fillStyle='#050608';ctx.fillRect(x,cy-slit*0.5,w,slit);
+  ctx.fillStyle='#454c5a';ctx.fillRect(x+1,cy-2,2.5,4);ctx.fillRect(x+w-3.5,cy-2,2.5,4);
+ }
+}
+
+const tiles=[];
+function addGroup(x,y,n,tw,th,gap,fs,pal=PAL.dark,isBar=false){
+ const arr=[];
+ for(let i=0;i<n;i++){
+  const tl=new FlapTile(x+i*(tw+gap),y,tw,th,fs,pal);
+  tl.isBar=isBar;
+  tiles.push(tl);arr.push(tl);
+ }
+ return arr;
+}
+function setText(arr,str,pal,cascade=true){
+ const s=String(str).padEnd(arr.length,' ').slice(0,arr.length);
+ for(let i=0;i<arr.length;i++) arr[i].set(s[i],pal,cascade?i*0.028:0);
+}
+
+// ---- 보드 레이아웃 구성 ----
+const wxFlaps=addGroup(722,26,3,44,68,5,44,PAL.ylw);
+const clkH=addGroup(1404,22,2,68,82,6,54,PAL.dark);
+const clkM=addGroup(1564,22,2,68,82,6,54,PAL.dark);
+const clkS=addGroup(1724,22,2,68,82,6,54,PAL.ylw);
+
+const ROWS=[
+ {id:'CPU', barCol:'#169ec9',y:178},
+ {id:'GPU', barCol:'#eb9816',y:282},
+ {id:'VRAM',barCol:'#9864ff',y:386},
+ {id:'RAM', barCol:'#1ba85f',y:490}
+].map(r=>({
+ ...r,
+ unit:  addGroup(44,  r.y,4, 42,68,5,40,PAL.dark),
+ load:  addGroup(256, r.y,4, 42,68,5,42,PAL.dark),
+ level: addGroup(468, r.y,10,24,68,5,10,PAL.off,true),
+ mid:   addGroup(782, r.y,5, 42,68,5,38,PAL.dark),
+ clk:   addGroup(1042,r.y,5, 42,68,5,38,PAL.dark),
+ cap:   addGroup(1302,r.y,5, 42,68,5,38,PAL.dark),
+ status:addGroup(1572,r.y,7, 40,68,4,32,PAL.grn)
+}));
+
+// 하단 게이트 스트립
+const botFans=addGroup(44, 634,9, 28,50,3,31,PAL.dark);
+const botNet =addGroup(366,634,11,28,50,3,31,PAL.dark);
+const botThm =addGroup(746,634,11,28,50,3,31,PAL.dark);
+const botTdp =addGroup(1126,634,4, 28,50,3,31,PAL.dark);
+
+// 초기 표시 문자
+setText(ROWS[0].unit,'CPU ',PAL.cyn,false);
+setText(ROWS[1].unit,'GPU ',PAL.amb,false);
+setText(ROWS[2].unit,'VRAM',PAL.vio,false);
+setText(ROWS[3].unit,'RAM ',PAL.grn,false);
+
+// ---- 배경 보드 섀시 1회 베이크 ----
+const bgCv=document.createElement('canvas');bgCv.width=1920;bgCv.height=720;
+(function bakeBG(){
+ const b=bgCv.getContext('2d');
+ b.fillStyle='#14171d';b.fillRect(0,0,1920,720);
+ // 매트 블랙 보드 리세스
+ b.fillStyle='#090a0d';b.strokeStyle='#2c313d';b.lineWidth=2;
+ rrPath(b,18,12,1884,696,12);b.fill();b.stroke();
+
+ // 4모서리 볼트
+ [[32,26],[1888,26],[32,694],[1888,694]].forEach(([sx,sy])=>{
+  b.fillStyle='#242833';b.strokeStyle='#484f60';b.lineWidth=1.5;
+  b.beginPath();b.arc(sx,sy,7,0,Math.PI*2);b.fill();b.stroke();
+  b.strokeStyle='#101217';b.beginPath();b.moveTo(sx-4,sy-4);b.lineTo(sx+4,sy+4);b.stroke();
+ });
+
+ // 공항 노란 비행기 배지
+ b.fillStyle='#f6c927';rrPath(b,44,24,74,74,8);b.fill();
+ b.save();b.translate(81,61);b.rotate(-0.42);
+ b.fillStyle='#101216';
+ b.beginPath();
+ b.moveTo(22,0);b.lineTo(6,-5);b.lineTo(-4,-20);b.lineTo(-9,-20);b.lineTo(-3,-4);
+ b.lineTo(-16,-4);b.lineTo(-21,-11);b.lineTo(-24,-11);b.lineTo(-21,0);
+ b.lineTo(-24,11);b.lineTo(-21,11);b.lineTo(-16,4);b.lineTo(-3,4);
+ b.lineTo(-9,20);b.lineTo(-4,20);b.lineTo(6,5);b.closePath();b.fill();
+ b.restore();
+
+ b.font=`700 30px ${FONT}`;b.fillStyle='#f4f6fa';b.fillText('SYSTEM DEPARTURES',136,56);
+ b.font=`600 13px ${UI_FONT}`;b.fillStyle='#788296';
+ b.fillText('AIRPORT SPLIT-FLAP TELEMETRY BOARD',136,102);
+
+ // 시계 콜론 점
+ [1534,1694].forEach(cx=>{
+  b.fillStyle='#f6c927';
+  b.beginPath();b.arc(cx,50,5,0,Math.PI*2);b.arc(cx,76,5,0,Math.PI*2);b.fill();
+ });
+
+ // 구분선 & 컬럼 헤더
+ b.fillStyle='#1f232c';b.fillRect(36,120,1848,2);
+ b.font=`700 14px ${UI_FONT}`;b.fillStyle='#7d879b';
+ [['UNIT',44],['LOAD',256],['LEVEL',468],['TEMP / USED',782],['CLOCK',1042],['PWR / CAP',1302],['STATUS',1572]].forEach(([t,x])=>b.fillText(t,x,156));
+
+ ROWS.forEach(r=>{
+  b.fillStyle=r.barCol;rrPath(b,32,r.y+4,5,60,2);b.fill();
+  b.fillStyle='#161920';b.fillRect(36,r.y+84,1848,1.5);
+ });
+
+ // 하단 게이트 스트립 헤더
+ b.fillStyle='#1f232c';b.fillRect(36,592,1848,2);
+ b.font=`700 13px ${UI_FONT}`;b.fillStyle='#7d879b';
+ b.fillText('FANS (CPU / CASE)',44,624);
+ b.fillText('NETWORK (D / U KB/S)',366,624);
+ b.fillText('THERMALS (SSD / VRM / BRD)',746,624);
+ b.fillText('GPU TDP',1126,624);
+ b.fillStyle='#12141b';b.strokeStyle='#262b36';b.lineWidth=1.5;
+ rrPath(b,1284,610,592,78,8);b.fill();b.stroke();
+ b.font=`700 13px ${UI_FONT}`;b.fillStyle='#7d879b';
+ b.fillText('GATE A1  //  SYSTEM UPTIME',1304,634);
+})();
+
+// ---- 센서 & 스플릿 플랩 갱신 ----
+function fmtNum(v,w){return Number.isFinite(v)?String(Math.round(v)).padStart(w,' '):'-'.repeat(w)}
+
+function updateBoard(){
+ // CPU
+ const cl=D.CPULOAD,ct=D.CPUTEMP;
+ setText(ROWS[0].load, Number.isFinite(cl)?fmtNum(cl,3)+'%':' --%', cl>=85?PAL.red:cl>=65?PAL.amb:PAL.dark);
+ setText(ROWS[0].mid,  Number.isFinite(ct)?fmtNum(ct,3)+'°C':' --°C', ct>=85?PAL.red:ct>=75?PAL.amb:PAL.dark);
+ setText(ROWS[0].clk,  Number.isFinite(D.CPUCLOCK)?fmtNum(D.CPUCLOCK,4)+'M':'----M', PAL.dark);
+ setText(ROWS[0].cap,  Number.isFinite(D.CPUPWR)?fmtNum(D.CPUPWR,4)+'W':'----W', PAL.dark);
+ const cLit=Number.isFinite(cl)?Math.round(clamp(cl,0,100)/10):0;
+ ROWS[0].level.forEach((tl,i)=>tl.set(' ',i<cLit?(i>=8?PAL.red:i>=6?PAL.amb:PAL.grn):PAL.off,i*0.018));
+ setText(ROWS[0].status, ct>=85?'OVERHT!':cl>=80?'MAX LD!':cl>=40?'ACTIVE ':'CRUISE ', ct>=85?PAL.red:cl>=80?PAL.amb:cl>=40?PAL.ylw:PAL.grn);
+
+ // GPU
+ const gl=D.GPULOAD,gt=D.GPUTEMP,gh=D.HOT;
+ setText(ROWS[1].load, Number.isFinite(gl)?fmtNum(gl,3)+'%':' --%', gl>=85?PAL.red:gl>=65?PAL.amb:PAL.dark);
+ const gMid=(Number.isFinite(gt)&&Number.isFinite(gh))?(String(Math.round(gt)).padStart(2,' ')+'/'+String(Math.round(gh)).padStart(2,' ')):Number.isFinite(gt)?fmtNum(gt,3)+'°C':'--/--';
+ setText(ROWS[1].mid,  gMid, gh>=90?PAL.red:gh>=78?PAL.amb:PAL.dark);
+ setText(ROWS[1].clk,  Number.isFinite(D.GPUCLOCK)?fmtNum(D.GPUCLOCK,4)+'M':'----M', PAL.dark);
+ setText(ROWS[1].cap,  Number.isFinite(D.GPUPWR)?fmtNum(D.GPUPWR,4)+'W':'----W', PAL.dark);
+ const gLit=Number.isFinite(gl)?Math.round(clamp(gl,0,100)/10):0;
+ ROWS[1].level.forEach((tl,i)=>tl.set(' ',i<gLit?(i>=8?PAL.red:i>=6?PAL.amb:PAL.cyn):PAL.off,i*0.018));
+ setText(ROWS[1].status, gh>=90?'OVERHT!':gl>=75?'BOOST  ':gl>=25?'ACTIVE ':'ON TIME', gh>=90?PAL.red:gl>=75?PAL.ylw:gl>=25?PAL.cyn:PAL.grn);
+
+ // VRAM (로드% 주 / 온도°C 부)
+ const vl=D.VLOAD,vt=D.VTEMP;
+ setText(ROWS[2].load, Number.isFinite(vl)?fmtNum(vl,3)+'%':' --%', vl>=85?PAL.red:PAL.dark);
+ setText(ROWS[2].mid,  Number.isFinite(vt)?fmtNum(vt,3)+'°C':' --°C', vt>=95?PAL.red:vt>=82?PAL.amb:PAL.dark);
+ setText(ROWS[2].clk,  Number.isFinite(D.GPUMCLK)?fmtNum(D.GPUMCLK,4)+'M':'----M', PAL.dark);
+ const vUsedG=Number.isFinite(D.VUSED)?(D.VUSED/1024).toFixed(1).padStart(4,' ')+'G':' --.-G';
+ setText(ROWS[2].cap,  vUsedG, PAL.dark);
+ const vLit=Number.isFinite(vl)?Math.round(clamp(vl,0,100)/10):0;
+ ROWS[2].level.forEach((tl,i)=>tl.set(' ',i<vLit?(i>=8?PAL.red:i>=6?PAL.amb:PAL.ylw):PAL.off,i*0.018));
+ setText(ROWS[2].status, vt>=95?'OVERHT!':vl>=80?'HIGH   ':'NOMINAL', vt>=95?PAL.red:vl>=80?PAL.ylw:PAL.grn);
+
+ // RAM
+ const rl=D.RAMLOAD;
+ setText(ROWS[3].load, Number.isFinite(rl)?fmtNum(rl,3)+'%':' --%', rl>=88?PAL.red:PAL.dark);
+ setText(ROWS[3].mid,  Number.isFinite(D.RUSED)?(D.RUSED/1024).toFixed(1).padStart(4,' ')+'G':' --.-G', PAL.dark);
+ setText(ROWS[3].clk,  Number.isFinite(D.MEMCLK)?fmtNum(D.MEMCLK,4)+'M':'----M', PAL.dark);
+ setText(ROWS[3].cap,  Number.isFinite(D.RFREE)?(D.RFREE/1024).toFixed(1).padStart(4,' ')+'G':' --.-G', PAL.dark);
+ const rLit=Number.isFinite(rl)?Math.round(clamp(rl,0,100)/10):0;
+ ROWS[3].level.forEach((tl,i)=>tl.set(' ',i<rLit?(i>=8?PAL.amb:PAL.grn):PAL.off,i*0.018));
+ setText(ROWS[3].status, rl>=85?'HEAVY  ':'STEADY ', rl>=85?PAL.ylw:PAL.grn);
+
+ // 날씨 플랩
+ if(CFG.weather!==false&&Number.isFinite(W.temp)){
+  setText(wxFlaps,String(Math.round(W.temp)).padStart(2,' ')+'°',PAL.ylw);
+ }else{
+  setText(wxFlaps,'--°',PAL.ylw);
+ }
+
+ // 하단 게이트 스트립
+ const cf=Number.isFinite(D.CPUFAN)?String(Math.round(D.CPUFAN)).padStart(4,'0'):'----';
+ const f1=Number.isFinite(D.FAN1)?String(Math.round(D.FAN1)).padStart(4,'0'):'----';
+ setText(botFans,`${cf}/${f1}`,PAL.dark);
+ const dn=Number.isFinite(D.DOWN)?String(Math.min(9999,Math.round(D.DOWN))).padStart(4,'0'):'----';
+ const up=Number.isFinite(D.UP)?String(Math.min(9999,Math.round(D.UP))).padStart(4,'0'):'----';
+ setText(botNet,`D${dn} U${up}`,PAL.dark);
+ const ssd=Number.isFinite(D.HDDTEMP)?String(Math.round(D.HDDTEMP)).padStart(2,' ')+'°':'--°';
+ const vrm=Number.isFinite(D.VRM)?String(Math.round(D.VRM)).padStart(2,' ')+'°':'--°';
+ const brd=Number.isFinite(D.BOARD)?String(Math.round(D.BOARD)).padStart(2,' ')+'°':'--°';
+ setText(botThm,`${ssd} ${vrm} ${brd}`,PAL.dark);
+ setText(botTdp,Number.isFinite(D.TDP)?fmtNum(D.TDP,3)+'%':' --%',(D.TDP||0)>=90?PAL.amb:PAL.dark);
+}
+
+function calmNumbers(now){
+ const all=now-lastNum>=CFG.number_interval*1000-60;if(all)lastNum=now;
+ for(const k of KEYS){
+  const e=E[k];if(!Number.isFinite(e)){D[k]=NaN;continue}
+  const [u,dz]=STEP[k];if(!Number.isFinite(D[k])){D[k]=Math.round(e/u)*u;continue}
+  if(!all)continue;
+  const net=k==='DOWN'||k==='UP',unit=net&&e>=1000?10:u;
+  if(Math.abs(e-D[k])>=(net?Math.max(dz,D[k]*0.05):dz)||((k.endsWith('LOAD')||k==='HOT')&&(e<0.5||e>99.4)))
+   D[k]=Math.round(e/unit)*unit;
+ }
+}
+window.feed=function(d){
+ if(!d||typeof d!=='object')return;
+ if(d.uptime)TXT.uptime=d.uptime;
+ for(const k of KEYS){
+  const v=Number.isFinite(d[k])?d[k]:NaN;
+  E[k]=Number.isFinite(v)?(Number.isFinite(E[k])?E[k]+(v-E[k])*CFG.smooth:v):NaN;
+ }
+ first=false;calmNumbers(performance.now());
+ updateBoard();
+ if(!ANIM)drawFrame(performance.now());
+};
+window.setWeather=function(w){if(w&&typeof w==='object'){Object.assign(W,w);updateBoard();}};
+
+function drawWeatherMini(cx,cy,code,day,nSec){
+ ctx.save();ctx.translate(cx,cy);
+ const rot=nSec*0.4,sw=Math.sin(nSec*1.2);
+ const sun=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(rot);
+  ctx.fillStyle='#f6c927';ctx.beginPath();ctx.arc(0,0,12,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#f6c927';ctx.lineWidth=3.5;ctx.lineCap='round';
+  for(let i=0;i<8;i++){const a=i*Math.PI/4;ctx.beginPath();ctx.moveTo(Math.cos(a)*17,Math.sin(a)*17);ctx.lineTo(Math.cos(a)*24,Math.sin(a)*24);ctx.stroke()}
+  ctx.restore();
+ };
+ const moon=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(sw*0.08);
+  ctx.fillStyle='#ffe896';ctx.beginPath();ctx.arc(0,0,16,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#090a0d';ctx.beginPath();ctx.arc(6,-5,13,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+ };
+ const cloud=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox+sw*2,oy);ctx.scale(sc,sc);
+  ctx.fillStyle='#c4cddb';
+  ctx.beginPath();ctx.arc(-10,3,11,0,Math.PI*2);ctx.arc(2,-3,14,0,Math.PI*2);ctx.arc(14,4,10,0,Math.PI*2);ctx.fillRect(-12,3,26,11);ctx.fill();
+  ctx.restore();
+ };
+ if(code<=1){day?sun(0,0,1):moon(0,0,1)}
+ else if(code===2){day?sun(10,-9,0.65):moon(10,-9,0.7);cloud(-2,4,0.92)}
+ else if(code===3){cloud(0,2,1)}
+ else if(code<=48){cloud(0,-5,0.88);ctx.strokeStyle='#8e9bb0';ctx.lineWidth=3;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(-14,13);ctx.lineTo(14,13);ctx.moveTo(-10,20);ctx.lineTo(16,20);ctx.stroke()}
+ else if(code<=67||(code>=80&&code<=82)){cloud(0,-5,0.9);ctx.strokeStyle='#38c4ff';ctx.lineWidth=3;ctx.lineCap='round';const ph=(nSec*1.8)%1;[-9,2,13].forEach(rx=>{ctx.beginPath();ctx.moveTo(rx-ph*3,10+ph*9);ctx.lineTo(rx-4-ph*3,19+ph*9);ctx.stroke()})}
+ else if(code<=86){cloud(0,-5,0.9);ctx.fillStyle='#ffffff';const ph=(nSec*0.9)%1;[-10,1,12].forEach((sx,i)=>{ctx.beginPath();ctx.arc(sx+Math.sin(nSec*2+i)*2,12+((ph+i*0.33)%1)*12,3,0,Math.PI*2);ctx.fill()})}
+ else{cloud(0,-5,0.9);ctx.fillStyle='#f6c927';ctx.beginPath();ctx.moveTo(2,4);ctx.lineTo(-7,18);ctx.lineTo(0,18);ctx.lineTo(-4,29);ctx.lineTo(10,14);ctx.lineTo(3,14);ctx.closePath();ctx.fill()}
+ ctx.restore();
+}
+
+function drawFrame(now){
+ const dt=new Date(),z=n=>String(n).padStart(2,'0'),nSec=now*0.001;
+ setText(clkH,z(dt.getHours()),PAL.dark,false);
+ setText(clkM,z(dt.getMinutes()),PAL.dark,false);
+ setText(clkS,z(dt.getSeconds()),PAL.ylw,false);
+
+ ctx.drawImage(bgCv,0,0);
+
+ // 날짜/요일
+ const dow='일월화수목금토'[dt.getDay()]+'요일';
+ ctx.font=`700 20px ${UI_FONT}`;ctx.fillStyle='#f6c927';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText(`${dt.getFullYear()}-${z(dt.getMonth()+1)}-${z(dt.getDate())}  ·  ${dow}`,136,81);
+
+ // 날씨
+ if(CFG.weather!==false){
+  const ok=Number.isFinite(W.temp)&&Number.isFinite(W.code);
+  drawWeatherMini(676,60,ok?W.code:0,W.day!==false,nSec);
+  const wMain=(W.city||'')+(ok?' '+(W.text||WTXT(W.code)):' 날씨 대기 중');
+  let sz=25;ctx.font=`700 ${sz}px ${UI_FONT}`;
+  while(sz>16&&ctx.measureText(wMain).width>460){sz--;ctx.font=`700 ${sz}px ${UI_FONT}`;}
+  ctx.fillStyle='#f4f6fa';ctx.fillText(wMain,886,54);
+  if(ok&&W.sub){
+   ctx.font=`600 18px ${UI_FONT}`;ctx.fillStyle='#8c96aa';
+   ctx.fillText(W.sub,886,84);
+  }
+ }
+
+ // 하단 게이트 업타임 + 상태 LED
+ ctx.font=`700 28px ${UI_FONT}`;ctx.fillStyle='#f4f6fa';ctx.textAlign='left';
+ ctx.fillText(TXT.uptime||'--',1304,670);
+ const hot=(D.CPUTEMP||0)>=85||(D.HOT||0)>=90||(D.VTEMP||0)>=95;
+ const beaconCol=hot?(Math.floor(now/300)%2?'#e0283d':'#521018'):'#1ba85f';
+ ctx.fillStyle=beaconCol;ctx.beginPath();ctx.arc(1706,656,6,0,Math.PI*2);ctx.fill();
+ ctx.font=`700 16px ${UI_FONT}`;ctx.fillStyle=hot?'#ff6b7c':'#48e88c';ctx.textAlign='right';
+ ctx.fillText(hot?'THERMAL ALERT':'BOARDING · OK',1854,662);
+
+ // 모든 스플릿 플랩 타일 렌더
+ for(let i=0;i<tiles.length;i++)tiles[i].draw();
+}
+
+function loop(now){
+ requestAnimationFrame(loop);
+ if(now-lastDraw<1000/CFG.fps-5)return;
+ const dt=Math.min(0.1,(now-lastDraw)/1000)||0.033;
+ lastDraw=now;
+ for(let i=0;i<tiles.length;i++)tiles[i].step(dt);
+ drawFrame(now);
+}
+
+updateBoard();
+drawFrame(performance.now());
+if(ANIM)requestAnimationFrame(loop);
+</script>
+</body>
+</html>

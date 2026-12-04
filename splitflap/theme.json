@@ -1,0 +1,8 @@
+{
+  "name": "공항 스플릿-플랩",
+  "entry": "index.html",
+  "preview": "preview.png",
+  "order": 110,
+  "photo": false,
+  "description": "값이 바뀔 때마다 금속 타일이 접혀 넘어가는 기계식 공항 출발 안내판"
+}
