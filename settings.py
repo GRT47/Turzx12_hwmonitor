@@ -1,6 +1,7 @@
 """설정(config.json)과 인증키(Windows DPAPI 암호화) 저장."""
 import json
 import os
+import secrets
 import sys
 
 import win32crypt
@@ -12,6 +13,7 @@ APP = "PanelTheme"
 HOME = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HOME, "config.json")
 KEYFILE = os.path.join(os.environ.get("APPDATA", HOME), APP, "weather.key")
+BLC_KEYFILE = os.path.join(os.environ.get("APPDATA", HOME), APP, "blc.cred")
 RES = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 THEMES_DIR = os.path.join(HOME, "themes")
@@ -25,6 +27,7 @@ THEMES = {k: v["name"] for k, v in BUILTIN_THEMES.items()}
 DEFAULT = {"theme": "h5", "animate": True, "fps": 30, "quality": 92, "rotate": 90, "number_interval": 2, "smooth": 0.4, "autorun_panel": False,
            "weather": {"enabled": True, "provider": "datago", "region": dict(DEFAULT_REGION)},
            "photo": {"path": "", "interval": 15},
+           "blc": {"mode": "demo", "user_id": ""},
            "update": {"auto_check": True, "skip": ""}}
 
 
@@ -60,6 +63,7 @@ def discover_themes():
             "dir": "",
             "preview_path": p if os.path.isfile(p) else "",
             "default_photo": "",
+            "vehicle": False,
             "external": False,
         }
 
@@ -132,6 +136,9 @@ def discover_themes():
             photo = raw.get("photo")
             if not isinstance(photo, bool):
                 photo = bool(base_info.get("photo", False))
+            vehicle = raw.get("vehicle")
+            if not isinstance(vehicle, bool):
+                vehicle = bool(base_info.get("vehicle", False))
             desc = raw.get("description")
             if not isinstance(desc, str):
                 desc = base_info.get("description", "")
@@ -147,6 +154,7 @@ def discover_themes():
                 "dir": tdir,
                 "preview_path": prev,
                 "default_photo": _safe_theme_path(tdir, raw.get("default_photo")),
+                "vehicle": vehicle,
                 "external": True,
             }
 
@@ -196,12 +204,15 @@ def load():
             user = json.load(f)
         w = user.pop("weather", {})
         p = user.pop("photo", {})
+        b = user.pop("blc", {})
         u = user.pop("update", {})
         cfg.update({k: v for k, v in user.items() if k in DEFAULT})
         if isinstance(w, dict):
             cfg["weather"].update({k: v for k, v in w.items() if k in DEFAULT["weather"]})
         if isinstance(p, dict):
             cfg["photo"].update({k: v for k, v in p.items() if k in DEFAULT["photo"]})
+        if isinstance(b, dict):
+            cfg["blc"].update({k: v for k, v in b.items() if k in DEFAULT["blc"]})
         if isinstance(u, dict):
             cfg["update"].update({k: v for k, v in u.items() if k in DEFAULT["update"]})
     except (OSError, ValueError):
@@ -236,3 +247,34 @@ def save_key(key):
     os.makedirs(os.path.dirname(KEYFILE), exist_ok=True)
     with open(KEYFILE, "wb") as f:
         f.write(win32crypt.CryptProtectData(key.encode("utf8"), APP, None, None, None, 0))
+
+
+def load_blc_cred():
+    """DPAPI로 암호화된 B-Lifecare 자격(비밀번호 + 기기 UUID) 복호화."""
+    try:
+        with open(BLC_KEYFILE, "rb") as f:
+            raw = win32crypt.CryptUnprotectData(f.read(), None, None, None, 0)[1].decode("utf8")
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return {"password": str(obj.get("password") or ""), "uuid": str(obj.get("uuid") or "")}
+    except Exception:
+        pass
+    return {"password": "", "uuid": ""}
+
+
+def save_blc_cred(password, uuid=""):
+    """B-Lifecare 비밀번호와 기기 UUID를 DPAPI로 암호화 저장."""
+    pwd = (password or "").strip()
+    dev = (uuid or "").strip()
+    if not dev:
+        prev = load_blc_cred()
+        dev = prev.get("uuid") or secrets.token_hex(8)
+    if not pwd:
+        if os.path.exists(BLC_KEYFILE):
+            os.remove(BLC_KEYFILE)
+        return {"password": "", "uuid": dev}
+    os.makedirs(os.path.dirname(BLC_KEYFILE), exist_ok=True)
+    payload = json.dumps({"password": pwd, "uuid": dev}, ensure_ascii=False).encode("utf8")
+    with open(BLC_KEYFILE, "wb") as f:
+        f.write(win32crypt.CryptProtectData(payload, APP, None, None, None, 0))
+    return {"password": pwd, "uuid": dev}

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QChe
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea,
                                QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
+import blc
 import kma
 import settings
 import updater
@@ -126,6 +127,10 @@ def glyph(kind, color=None, size=20):
         p.drawRoundedRect(QRectF(3, 4, 18, 16), 3, 3)
         p.drawEllipse(QPointF(9, 10), 1.8, 1.8)
         p.drawPolyline([QPointF(4, 18), QPointF(10, 13), QPointF(14, 16), QPointF(17, 13), QPointF(20, 16)])
+    elif kind == "vehicle":
+        p.drawRoundedRect(QRectF(2.5, 6.5, 16.5, 11), 2.5, 2.5)
+        p.drawLine(QPointF(20.8, 10), QPointF(20.8, 14))
+        p.drawPolyline([QPointF(11.8, 8.8), QPointF(8.8, 12.2), QPointF(11.8, 12.2), QPointF(9.8, 15.2)])
     elif kind == "display":
         p.drawRoundedRect(QRectF(2, 6, 20, 10), 2, 2)
         p.drawLine(QPointF(9, 20), QPointF(15, 20))
@@ -214,6 +219,7 @@ def autostart_set(on):
 
 class Bridge(QObject):
     tested = Signal(str, bool)
+    blc_tested = Signal(str, bool)
     stopped = Signal()
     resumed = Signal()
     upd_found = Signal(object, bool)
@@ -481,7 +487,7 @@ class ThemeCard(QAbstractButton):
         f = QFont(UI, 10, QFont.Bold)
         p.setFont(f)
         name_w = r.width() - 22
-        badges = (["사진"] if self.meta.get("photo") else []) + ([] if self.meta.get("external", True) else ["내장"])
+        badges = (["사진"] if self.meta.get("photo") else []) + (["차량"] if self.meta.get("vehicle") else []) + ([] if self.meta.get("external", True) else ["내장"])
         bf = QFont(UI, 7, QFont.Bold)
         bx = r.right() - 11
         for b in reversed(badges):
@@ -560,7 +566,7 @@ def row(label_text, widget, hint=""):
 
 
 class Window(QWidget):
-    PAGES = (("theme", "테마"), ("weather", "날씨"), ("photo", "사진 프레임"), ("display", "화면"), ("app", "프로그램"))
+    PAGES = (("theme", "테마"), ("weather", "날씨"), ("photo", "사진 프레임"), ("vehicle", "차량 배터리"), ("display", "화면"), ("app", "프로그램"))
 
     def __init__(self, use_panel=True):
         super().__init__()
@@ -569,10 +575,11 @@ class Window(QWidget):
         self.setWindowIcon(make_icon(True))
         self.setMinimumSize(1060, 700)
         self.resize(1280, 840)
-        self.cfg, self.key = settings.load(), settings.load_key()
+        self.cfg, self.key, self.blc_cred = settings.load(), settings.load_key(), settings.load_blc_cred()
         self.engine, self.regions, self.really_quit, self.busy = Engine(use_panel), kma.load_regions(), False, False
         self.bridge = Bridge()
         self.bridge.tested.connect(self.on_tested)
+        self.bridge.blc_tested.connect(self.on_blc_tested)
         self.bridge.stopped.connect(self.on_stopped)
         self.bridge.resumed.connect(self._on_resume_done)
         self.bridge.upd_found.connect(self._on_update_found)
@@ -642,7 +649,7 @@ class Window(QWidget):
         self.upd_pill = QPushButton("")
         self.upd_pill.setObjectName("pill")
         self.upd_pill.setCursor(Qt.PointingHandCursor)
-        self.upd_pill.clicked.connect(lambda: self.show_page(4))
+        self.upd_pill.clicked.connect(lambda: self.show_page(len(self.PAGES) - 1))
         self.upd_pill.hide()
         rv.addWidget(self.upd_pill)
         rv.addSpacing(8)
@@ -684,7 +691,7 @@ class Window(QWidget):
         self.preview = PreviewFrame()
         bv.addWidget(self.preview)
         self.stack = QStackedWidget()
-        for maker in (self._page_theme, self._page_weather, self._page_photo, self._page_display, self._page_app):
+        for maker in (self._page_theme, self._page_weather, self._page_photo, self._page_vehicle, self._page_display, self._page_app):
             area = QScrollArea(widgetResizable=True)
             area.setFrameShape(QFrame.NoFrame)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -838,6 +845,53 @@ class Window(QWidget):
         self.p_int = QDoubleSpinBox(minimum=3, maximum=300, singleStep=1, decimals=0, suffix=" 초")
         self.p_int.valueChanged.connect(self.changed)
         s.addWidget(row("전환 간격", stepper(self.p_int), "폴더를 골랐을 때 다음 사진으로 넘어가는 간격"))
+        v.addWidget(f)
+
+    def _page_vehicle(self, v):
+        self.page_head(v, "차량 배터리", "LG에너지솔루션 B-Lifecare 계정을 연동해 전기차 SoC · 주행가능거리 · SOHC · BMS 정보를 차량 테마에 표시합니다.")
+        f, s = section("연동 모드", "직접 연동 시 X.509 RSA 공개키(PKCS#1 v1.5)로 암호화해 로그인하며, 비밀번호는 Windows DPAPI로 안전하게 저장됩니다.")
+        self.b_mode = Segmented()
+        self.b_mode.addItem("B-Lifecare 직접 연동", "live")
+        self.b_mode.addItem("데모 데이터", "demo")
+        self.b_mode.addItem("사용 안 함", "off")
+        self.b_mode.currentIndexChanged.connect(self.changed)
+        s.addWidget(self.b_mode)
+        v.addWidget(f)
+
+        f, s = section("B-Lifecare 계정", "evcockpit(EV 배터리 · PC 콕핏) 등 '차량' 배지가 붙은 테마에서 동작합니다. 비밀번호 5회 오류 시 계정이 잠기므로 실패 시 자동 재시도하지 않습니다.")
+        self.b_user = QLineEdit(placeholderText="B-Lifecare 아이디")
+        self.b_user.setAccessibleName("B-Lifecare 아이디")
+        self.b_user.editingFinished.connect(self.changed)
+        s.addWidget(row("아이디", self.b_user))
+
+        pr = QHBoxLayout()
+        pr.setSpacing(8)
+        self.b_pass = QLineEdit(placeholderText="비밀번호 (DPAPI 암호화 저장)")
+        self.b_pass.setEchoMode(QLineEdit.Password)
+        self.b_pass.setAccessibleName("B-Lifecare 비밀번호")
+        self.b_pass.editingFinished.connect(self.changed)
+        pr.addWidget(self.b_pass, 1)
+        b_eye = QPushButton("보기")
+        b_eye.setObjectName("ghost")
+        b_eye.setCheckable(True)
+        b_eye.toggled.connect(lambda on: (self.b_pass.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password), b_eye.setText("숨기기" if on else "보기")))
+        pr.addWidget(b_eye)
+        pw_wrap = QWidget()
+        pw_wrap.setLayout(pr)
+        pr.setContentsMargins(0, 0, 0, 0)
+        s.addWidget(row("비밀번호", pw_wrap))
+
+        s.addWidget(row("조회 간격", label("15분 고정", "big"), "차량 SoC·주행 상태는 15분마다, BMS·인증서 상세는 30분마다 갱신합니다"))
+
+        br = QHBoxLayout()
+        self.b_test = QPushButton("연결 테스트")
+        self.b_test.clicked.connect(self.test_blc)
+        br.addWidget(self.b_test)
+        br.addStretch()
+        s.addLayout(br)
+        self.b_msg = label("", "mute", True)
+        self.b_msg.hide()
+        s.addWidget(self.b_msg)
         v.addWidget(f)
 
     def _page_display(self, v):
@@ -1021,7 +1075,7 @@ class Window(QWidget):
                 settings.save(self.cfg)
             except Exception:
                 pass
-        self.engine.configure(self.cfg, self.key)
+        self.engine.configure(self.cfg, self.key, self.blc_cred)
         self.tick()
         self.theme_count.setText(f"{len(self.theme_catalog)}개 · 새로고침됨")
         self._theme_reset_timer.start()
@@ -1031,13 +1085,16 @@ class Window(QWidget):
         os.startfile(settings.THEMES_DIR)
 
     def _fill(self):
-        c, w, p = self.cfg, self.cfg["weather"], self.cfg["photo"]
+        c, w, p, b = self.cfg, self.cfg["weather"], self.cfg["photo"], self.cfg["blc"]
         self._check_theme(c["theme"])
         self.w_on.setChecked(w["enabled"])
         self.w_provider.setCurrentIndex(max(0, self.w_provider.findData(w["provider"])))
         self.w_key.setText(self.key)
         self.p_int.setValue(p["interval"])
         self.sync_photo()
+        self.b_mode.setCurrentIndex(max(0, self.b_mode.findData(b.get("mode", "demo"))))
+        self.b_user.setText(b.get("user_id", ""))
+        self.b_pass.setText(self.blc_cred.get("password", ""))
         self.v_anim.setChecked(c["animate"])
         self.v_flip.setChecked(c["rotate"] == 270)
         self.v_int.setValue(c["number_interval"])
@@ -1176,20 +1233,24 @@ class Window(QWidget):
             self.save_timer.start()
 
     def apply(self):
-        c, w, p = self.cfg, self.cfg["weather"], self.cfg["photo"]
+        c, w, p, b = self.cfg, self.cfg["weather"], self.cfg["photo"], self.cfg["blc"]
         c.update(animate=self.v_anim.isChecked(), rotate=270 if self.v_flip.isChecked() else 90, number_interval=int(self.v_int.value()),
                  smooth=self.v_smooth.currentData(), autorun_panel=self.a_run.isChecked())
         w.update(enabled=self.w_on.isChecked(), provider=self.w_provider.currentData())
         p.update(interval=int(self.p_int.value()))
+        b.update(mode=self.b_mode.currentData(), user_id=self.b_user.text().strip())
         c["update"]["auto_check"] = self.u_auto.isChecked()
         try:
             settings.save(c)
             if self.w_key.text().strip() != self.key:
                 self.key = self.w_key.text().strip()
                 settings.save_key(self.key)
+            new_pwd = self.b_pass.text().strip()
+            if new_pwd != self.blc_cred.get("password", "") or (new_pwd and not self.blc_cred.get("uuid")):
+                self.blc_cred = settings.save_blc_cred(new_pwd, self.blc_cred.get("uuid", ""))
         except Exception as e:
             QMessageBox.warning(self, "설정 저장", f"설정을 저장하지 못했습니다.\n{e}")
-        self.engine.configure(c, self.key)
+        self.engine.configure(c, self.key, self.blc_cred)
 
     def set_boot(self, on):
         try:
@@ -1219,6 +1280,33 @@ class Window(QWidget):
         self.w_test.setEnabled(True)
         self.w_msg.setText(("정상: " if ok else "실패: ") + text)
         self.w_msg.setStyleSheet(f"color:{C['ok'] if ok else C['bad']};")
+
+    def test_blc(self):
+        self.b_test.setEnabled(False)
+        self.b_msg.setObjectName("mute")
+        self.b_msg.setStyleSheet("")
+        self.b_msg.setText("확인 중…")
+        self.b_msg.show()
+        mode = self.b_mode.currentData()
+        uid = self.b_user.text().strip()
+        pwd = self.b_pass.text().strip()
+        uuid = self.blc_cred.get("uuid", "")
+        region = dict(self.cfg["weather"]["region"])
+
+        def job():
+            try:
+                summary = blc.test_connection(mode, uid, pwd, region, uuid)
+                self.bridge.blc_tested.emit(summary, True)
+            except blc.BlcError as e:
+                self.bridge.blc_tested.emit(str(e), False)
+            except Exception as e:
+                self.bridge.blc_tested.emit(f"연결 오류: {type(e).__name__}", False)
+        threading.Thread(target=job, daemon=True).start()
+
+    def on_blc_tested(self, text, ok):
+        self.b_test.setEnabled(True)
+        self.b_msg.setText(("정상: " if ok else "실패: ") + text)
+        self.b_msg.setStyleSheet(f"color:{C['ok'] if ok else C['bad']};")
 
     # ---- 업데이트 ----
     def check_update(self, manual):

@@ -21,6 +21,7 @@ import usb.core
 import websockets
 from PIL import Image, ImageEnhance, ImageOps
 
+import blc
 import settings
 from kma import Weather
 from panel import HEIGHT, WIDTH, Panel, PanelBusy
@@ -408,8 +409,8 @@ class Engine:
         self.lock = threading.Lock()
         self._stop_req = threading.Event()
         self._sender = None
-        self.cfg, self.key = settings.load(), settings.load_key()
-        self.last_frame, self.status = None, {"running": False, "panel": "꺼짐", "aida": None, "weather": "", "fps": 0.0, "error": ""}
+        self.cfg, self.key, self.blc_cred = settings.load(), settings.load_key(), settings.load_blc_cred()
+        self.last_frame, self.status = None, {"running": False, "panel": "꺼짐", "aida": None, "weather": "", "blc": "", "fps": 0.0, "error": ""}
 
     @property
     def running(self):
@@ -437,8 +438,10 @@ class Engine:
                     pass
             t.join(timeout)
 
-    def configure(self, cfg, key):
+    def configure(self, cfg, key, blc_cred=None):
         self.cfg, self.key = json.loads(json.dumps(cfg)), key
+        if blc_cred is not None:
+            self.blc_cred = dict(blc_cred)
         if self.running and self.loop and self.reload:
             try:
                 self.loop.call_soon_threadsafe(self.reload.set)
@@ -469,14 +472,15 @@ class Engine:
             self.loop = None
             self._sender = None
             self.last_frame = None
-            self.status.update(running=False, panel="꺼짐", aida=None, weather="", fps=0.0)
+            self.status.update(running=False, panel="꺼짐", aida=None, weather="", blc="", fps=0.0)
 
     def _page(self, d, photos=None, meta=None):
         c = self.cfg
         p = c.get("photo", {})
         base = pathlib.Path(meta["dir"]).resolve().as_uri().rstrip("/") + "/" if meta and meta.get("dir") else ""
         page = {k: c[k] for k in ("theme", "fps", "rotate", "animate", "number_interval", "smooth")}
-        page.update(weather=c["weather"]["enabled"], vram=round(d.get("VTOTAL", 10240)), ram=round(d.get("RTOTAL", 0)),
+        page.update(weather=c["weather"]["enabled"], vehicle=bool(meta and meta.get("vehicle")),
+                    vram=round(d.get("VTOTAL", 10240)), ram=round(d.get("RTOTAL", 0)),
                     photos=photos or [], photo_interval=max(3, int(p.get("interval", 15))), base=base)
         cfg_json = json.dumps(page, ensure_ascii=False).replace("</", "<\\/")
         if meta and meta.get("entry_type") == "html" and os.path.isfile(meta.get("entry_path", "")):
@@ -506,7 +510,7 @@ class Engine:
                 sender.push(data)
 
         sensors = await self.loop.run_in_executor(pool, Sensors)
-        sender, weather = None, None
+        sender, weather, blc_svc = None, None, None
         browser = Browser(on_frame)
         try:
             await asyncio.sleep(0.6)
@@ -517,7 +521,7 @@ class Engine:
                 self._sender = sender
                 sender.start()
             self.reload.set()
-            t, f0, cast_key, photo_sig, photos = time.monotonic(), 0, None, None, []
+            t, f0, cast_key, photo_sig, photos, last_blc_json = time.monotonic(), 0, None, None, [], None
             last_frame_at = time.monotonic()
             while not self.quit.is_set() and not self._stop_req.is_set():
                 if self.reload.is_set():
@@ -535,6 +539,21 @@ class Engine:
                     themes = settings.discover_themes()
                     tid = self.cfg.get("theme", "h5")
                     meta = themes.get(tid) or themes.get("h5") or next(iter(themes.values()), None)
+                    bcfg = self.cfg.get("blc", {})
+                    bmode = bcfg.get("mode", "demo")
+                    want_blc = bool(meta and meta.get("vehicle")) and bmode in ("live", "demo")
+                    if want_blc:
+                        bcred = self.blc_cred or {}
+                        bargs = (bmode, bcfg.get("user_id", ""), bcred.get("password", ""), bcred.get("uuid", ""), w["region"])
+                        if blc_svc is None:
+                            blc_svc = blc.BlifeCare(*bargs)
+                            blc_svc.start()
+                        else:
+                            blc_svc.configure(*bargs)
+                    elif blc_svc:
+                        blc_svc.stop()
+                        blc_svc = None
+                        last_blc_json = None
                     photo_path = settings.photo_source(self.cfg, meta)
                     sig = _photo_signature(photo_path)
                     photo_changed = sig != photo_sig
@@ -546,6 +565,7 @@ class Engine:
                     new_key = (mode, payload, preload_js, tsig)
                     if new_key != cast_key or photo_changed:
                         cast_key = new_key
+                        last_blc_json = None
                         try:
                             await browser.cmd("Page.stopScreencast")
                         except RuntimeError:
@@ -563,12 +583,19 @@ class Engine:
                     _log(f"sensor read error: {e}")
                 if weather:
                     await browser.call(f"window.setWeather&&window.setWeather({json.dumps(weather.current())})")
+                if blc_svc:
+                    cur_blc = json.dumps(blc_svc.current(), ensure_ascii=False)
+                    if cur_blc != last_blc_json:
+                        await browser.call(f"window.setVehicle&&window.setVehicle({cur_blc})")
+                        last_blc_json = cur_blc
                 await browser.call(f"window.feed&&window.feed({json.dumps(d)})")
                 now = time.monotonic()
                 if now - t >= 1:
                     self.status.update(fps=(frames - f0) / (now - t), error="")
                     t, f0 = now, frames
-                self.status.update(panel=sender.state if sender else "미리보기만", aida=sensors.aida_ok, weather=weather.message if weather else "사용 안 함")
+                self.status.update(panel=sender.state if sender else "미리보기만", aida=sensors.aida_ok,
+                                   weather=weather.message if weather else "사용 안 함",
+                                   blc=blc_svc.message if blc_svc else "사용 안 함")
                 waits = [asyncio.create_task(self.quit.wait()), asyncio.create_task(self.reload.wait())]
                 await asyncio.wait(waits, timeout=1, return_when=asyncio.FIRST_COMPLETED)
                 for x in waits:
@@ -578,6 +605,8 @@ class Engine:
                 if self.cfg.get("animate", True) and time.monotonic() - last_frame_at > 20:
                     raise RuntimeError("화면 프레임이 20초간 멈춰 브라우저를 재시작합니다.")
         finally:
+            if blc_svc:
+                blc_svc.stop()
             if weather:
                 weather.stop()
             if sender:
