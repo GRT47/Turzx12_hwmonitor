@@ -18,6 +18,9 @@ PanelTheme 프로그램(`main` 브랜치)이 읽는 테마 모음입니다. 폴�
 | `trainlcd` | 열차 · 신칸센 LCD |
 | `nixie` | 닉시관 · 진공관 데스크 |
 | `biomonitor` | 생체 심전도 ECG |
+| `evcockpit` | EV 배터리 · PC 콕핏 |
+| `evcluster` | EV 파노라마 클러스터 |
+| `evclusterd` | EV 파노라마 클러스터 다크 |
 
 - 테마 만드는 법: [THEMES_GUIDE.md](THEMES_GUIDE.md)
 - 사진은 저장소에 올리지 않습니다. 사진 테마는 프로그램에서 사진을 고르거나, 테마 폴더에 `default_photo.gif`(또는 .png/.jpg)를 넣으면 기본 사진으로 씁니다. 사진이 없으면 기본 그림이 나옵니다.

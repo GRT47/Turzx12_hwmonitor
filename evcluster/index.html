@@ -1,0 +1,1009 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>EV Panoramic Light Cluster</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#eef3f8}
+  canvas{position:absolute;left:0;top:0;width:1920px;height:720px;transform-origin:0 0;display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="720"></canvas>
+<script>
+const CFG=Object.assign({theme:'evcluster',fps:30,rotate:90,vram:10240,ram:32690,number_interval:2,smooth:.4,animate:true,weather:true,vehicle:true},window.CFG||{});
+const cv=document.getElementById('c');
+cv.style.transform=CFG.rotate===270?'translate(0,1920px) rotate(-90deg)':CFG.rotate===90?'translate(720px,0) rotate(90deg)':'';
+const ctx=cv.getContext('2d',{alpha:false});
+
+const FONT='"Segoe UI","Malgun Gothic",sans-serif';
+const MONO='"Consolas","Cascadia Mono","Segoe UI",monospace';
+const KEYS=['CPULOAD','CPUTEMP','CPUCLOCK','CPUPWR','CPUFAN','GPULOAD','GPUTEMP','HOT','GPUPWR','GPUCLOCK','TDP','VLOAD','VTEMP','VUSED','GPUMCLK','RAMLOAD','RUSED','RFREE','MEMCLK','FAN1','HDDTEMP','VRM','BOARD','DREAD','DWRITE','DOWN','UP'];
+const STEP={CPULOAD:[1,2],GPULOAD:[1,2],VLOAD:[1,1],RAMLOAD:[1,1],CPUTEMP:[1,1],GPUTEMP:[1,1],HOT:[1,1],VTEMP:[1,1],HDDTEMP:[1,1],VRM:[1,1],BOARD:[1,1],CPUCLOCK:[50,60],GPUCLOCK:[15,20],CPUPWR:[1,2],GPUPWR:[1,2],TDP:[1,2],CPUFAN:[10,20],FAN1:[10,20],VUSED:[10,30],RUSED:[10,50],RFREE:[10,50],MEMCLK:[1,10],GPUMCLK:[1,10],DREAD:[1,1],DWRITE:[1,1],DOWN:[1,1],UP:[1,1]};
+const S={},E={},D={},FROM={},TO={};
+const W={temp:null,code:null,day:true,text:'',sub:'',city:''};
+const ARR={drives:[]},TXT={uptime:'--'};
+let V=null,vSocSmooth=NaN;
+let ANIM=CFG.animate!==false,t0=performance.now(),lastNum=-1e9,first=true,lastDraw=0,prevT=performance.now(),evRingAng=0,evOuterAng=0,pcRingAng=0,pcOuterAng=0,fanAng=0;
+const SPARKS=Array.from({length:16},(_,i)=>({x:(i*123+40)%1900,y:96+((i*97)%500),r:1.4+(i%3)*0.6,sp:10+(i%5)*4,ph:i*0.7}));
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const WTXT=c=>c<=1?'맑음':c===2?'구름 조금':c===3?'흐림':c<=48?'안개':c<=57?'이슬비':c<=67?'비':c<=77?'눈':c<=82?'소나기':c<=86?'눈':'뇌우';
+
+function rrPath(g,x,y,w,h,r){
+ g.beginPath();g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);
+ g.lineTo(x+w,y+h-r);g.arcTo(x+w,y+h,x+w-r,y+h,r);
+ g.lineTo(x+r,y+h);g.arcTo(x,y+h,x,y+h-r,r);
+ g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.closePath();
+}
+
+function fitText(text,x,y,maxW,startSz,minSz,fontWeight,col,align='left',base='alphabetic'){
+ let sz=startSz;
+ ctx.font=`${fontWeight} ${sz}px ${FONT}`;
+ while(sz>minSz&&ctx.measureText(text).width>maxW){sz--;ctx.font=`${fontWeight} ${sz}px ${FONT}`;}
+ let out=text;
+ if(ctx.measureText(out).width>maxW){
+  while(out.length>4&&ctx.measureText(out+'…').width>maxW)out=out.slice(0,-1);
+  out+='…';
+ }
+ ctx.fillStyle=col;ctx.textAlign=align;ctx.textBaseline=base;
+ ctx.fillText(out,x,y);
+}
+
+function drawWrapped2(text,x,yCenter,maxW,fontStr,col){
+ ctx.font=fontStr;ctx.fillStyle=col;ctx.textAlign='left';ctx.textBaseline='middle';
+ if(ctx.measureText(text).width<=maxW){ctx.fillText(text,x,yCenter);return;}
+ let cut=text.length;
+ while(cut>4&&ctx.measureText(text.slice(0,cut)).width>maxW)cut--;
+ const sp=text.lastIndexOf(' ',cut);
+ if(sp>Math.floor(cut*0.45))cut=sp;
+ const l1=text.slice(0,cut).trim();
+ let l2=text.slice(cut).trim();
+ if(ctx.measureText(l2).width>maxW){
+  while(l2.length>4&&ctx.measureText(l2+'…').width>maxW)l2=l2.slice(0,-1);
+  l2+='…';
+ }
+ ctx.fillText(l1,x,yCenter-13);
+ ctx.fillText(l2,x,yCenter+13);
+}
+
+// ---- 세라믹 화이트 / 알파인 실버 정적 배경 베이크 (하단 4포드 고가독성) ----
+const bgCv=document.createElement('canvas');bgCv.width=1920;bgCv.height=720;
+(function bakeBG(){
+ const b=bgCv.getContext('2d');
+ const bgG=b.createLinearGradient(0,0,1920,720);
+ bgG.addColorStop(0,'#eaf0f6');bgG.addColorStop(0.5,'#f4f7fb');bgG.addColorStop(1,'#edf2f7');
+ b.fillStyle=bgG;b.fillRect(0,0,1920,720);
+
+ // 상단 파노라마 화이트 헤더 바 (h=72)
+ b.fillStyle='#ffffff';b.fillRect(0,0,1920,72);
+ b.fillStyle='#d5dfe9';b.fillRect(0,71,1920,1.5);
+ b.fillStyle='#dce5ef';
+ b.fillRect(622,16,1.5,40);
+ b.fillRect(1218,16,1.5,40);
+ b.fillRect(1478,16,1.5,40);
+ b.font=`700 14px ${FONT}`;b.fillStyle='#475569';b.textAlign='left';b.textBaseline='alphabetic';
+ b.fillText('PC UPTIME',1236,26);
+
+ // 포드 카드 헬퍼
+ const pod=(x,y,w,h,r=20)=>{
+  b.fillStyle='#e2e9f2';rrPath(b,x,y+3,w,h,r);b.fill();
+  b.fillStyle='#ffffff';b.strokeStyle='#d4dee9';b.lineWidth=1.5;
+  rrPath(b,x,y,w,h,r);b.fill();b.stroke();
+ };
+
+ // Zone 1: 좌측 EV 배터리 정밀 계기판 포드 (y: 84..608, h=524)
+ pod(24,84,532,524,22);
+ b.font=`800 15px ${FONT}`;b.fillStyle='#475569';b.textAlign='left';
+ b.fillText('EV BATTERY CLUSTER',46,114);
+
+ // 정밀 크롬/펄 계기판 다이얼 베이크 (shadowBlur 없음)
+ const gx=290,gy=298,gr=129,a0=Math.PI*0.75,aSpan=Math.PI*1.5;
+ // 외곽 브러시드 메탈 링 & 눈금 베젤
+ b.fillStyle='#f8fafc';b.strokeStyle='#cbd5e1';b.lineWidth=1.5;
+ b.beginPath();b.arc(gx,gy,150,0,Math.PI*2);b.fill();b.stroke();
+ // 40분할 미세/주 눈금 (2.5% 간격)
+ for(let i=0;i<=40;i++){
+  const ang=a0+aSpan*(i/40),card=i%10===0,maj=i%4===0;
+  b.strokeStyle=card?'#1e293b':maj?'#64748b':'#cbd5e1';
+  b.lineWidth=card?2.8:maj?2.0:1.2;
+  b.beginPath();
+  b.moveTo(gx+Math.cos(ang)*142,gy+Math.sin(ang)*142);
+  b.lineTo(gx+Math.cos(ang)*(card?154:maj?150:147),gy+Math.sin(ang)*(card?154:maj?150:147));
+  b.stroke();
+ }
+ // 외곽 스케일 숫자 (0 · 25 · 50 · 75 · 100)
+ [0,25,50,75,100].forEach(pct=>{
+  const ang=a0+aSpan*(pct/100);
+  const rad=pct===50?165:166;
+  b.font=`800 13px ${MONO}`;b.fillStyle='#64748b';b.textAlign='center';b.textBaseline='middle';
+  b.fillText(String(pct),gx+Math.cos(ang)*rad,gy+Math.sin(ang)*rad);
+ });
+ // 오목한 게이지 홈 트랙 (r=129, w=22)
+ b.strokeStyle='#e2e8f0';b.lineWidth=22;b.lineCap='round';
+ b.beginPath();b.arc(gx,gy,gr,a0,a0+aSpan);b.stroke();
+ b.strokeStyle='#cbd5e1';b.lineWidth=1.2;b.lineCap='butt';
+ b.beginPath();b.arc(gx,gy,gr+11,a0,a0+aSpan);b.stroke();
+ b.beginPath();b.arc(gx,gy,gr-11,a0,a0+aSpan);b.stroke();
+ // 중앙 새틴 펄 다이얼 페이스
+ const faceG=b.createRadialGradient(gx,gy-24,18,gx,gy,110);
+ faceG.addColorStop(0,'#ffffff');faceG.addColorStop(0.75,'#f8fbff');faceG.addColorStop(1,'#eaf1f8');
+ b.fillStyle=faceG;b.strokeStyle='#d4e0ec';b.lineWidth=1.5;
+ b.beginPath();b.arc(gx,gy,110,0,Math.PI*2);b.fill();b.stroke();
+ b.strokeStyle='rgba(148,163,184,0.22)';b.lineWidth=1;
+ b.beginPath();b.arc(gx,gy,103,0,Math.PI*2);b.stroke();
+
+ // 하단 3열 요약 카드 (상단 컬러 액센트 바 + 그라데이션)
+ ['#0284c7','#059669','#0f766e'].forEach((ac,i)=>{
+  const tx=40+i*168;
+  const cg=b.createLinearGradient(tx,468,tx,594);
+  cg.addColorStop(0,'#ffffff');cg.addColorStop(1,'#f3f7fc');
+  b.fillStyle=cg;b.strokeStyle='#d4dee9';b.lineWidth=1.3;
+  rrPath(b,tx,468,160,126,12);b.fill();b.stroke();
+  b.fillStyle=ac;rrPath(b,tx+12,468,52,3.5,2);b.fill();
+ });
+
+ // Zone 2-1: 중앙 상단 EV 섀시 & 에너지 플로우 스테이지 (y: 84..394, h=310)
+ pod(572,84,776,310,22);
+ const stG=b.createRadialGradient(960,238,40,960,238,340);
+ stG.addColorStop(0,'#eef6fc');stG.addColorStop(1,'#f8fafc');
+ b.fillStyle=stG;rrPath(b,584,96,752,286,16);b.fill();
+ b.font=`800 15px ${FONT}`;b.fillStyle='#475569';
+ b.textAlign='left';
+ b.fillText('PACK VOLTAGE',600,120);
+ b.fillText('MODULE TEMP',600,332);
+ b.textAlign='right';
+ b.fillText('CELL BALANCE',1320,120);
+ b.fillText('ISOLATION · DTC',1320,332);
+
+ // Zone 2-2: 중앙 하단 충전 습관 / RUL 예측 (y: 406..608, h=202)
+ pod(572,406,382,202,20);
+ b.font=`800 15px ${FONT}`;b.fillStyle='#475569';b.textAlign='left';
+ b.fillText('CHARGE HABIT & STRESS',592,434);
+
+ pod(966,406,382,202,20);
+ b.font=`800 15px ${FONT}`;b.fillStyle='#475569';b.textAlign='left';
+ b.fillText('RUL FORECAST · 잔존수명',988,434);
+
+ // Zone 3: 우측 PC 동심원 파워 다이얼 포드 (y: 84..608, h=524)
+ pod(1364,84,532,524,22);
+ b.font=`800 15px ${FONT}`;b.fillStyle='#475569';b.textAlign='left';
+ b.fillText('PC POWER CLUSTER',1388,114);
+ const px=1630,py=248;
+ for(let i=0;i<=20;i++){
+  const ang=a0+aSpan*(i/20),maj=i%5===0;
+  b.strokeStyle=maj?'#64748b':'#cbd5e1';b.lineWidth=maj?2.4:1.4;
+  b.beginPath();
+  b.moveTo(px+Math.cos(ang)*146,py+Math.sin(ang)*146);
+  b.lineTo(px+Math.cos(ang)*(maj?155:151),py+Math.sin(ang)*(maj?155:151));
+  b.stroke();
+ }
+ // VRAM / RAM 하단 웰 (h=82)
+ b.fillStyle='#f6f9fc';b.strokeStyle='#dce5ef';b.lineWidth=1.2;
+ rrPath(b,1388,418,484,84,12);b.fill();b.stroke();
+ rrPath(b,1388,512,484,84,12);b.fill();b.stroke();
+
+ // ---- 하단 4개 독립 고가독성 포드 (y: 620..708, h=88) ----
+ pod(24,620,520,88,16);     // Pod 1: AI CARE 2줄 팁
+ pod(556,620,408,88,16);    // Pod 2: COOLING & NETWORK
+ pod(976,620,286,88,16);    // Pod 3: SSD / VRM / BRD 프로브
+ pod(1274,620,622,88,16);   // Pod 4: 6개 스토리지 드라이브
+
+ // Pod 1 AI CARE 솔리드 배지
+ b.fillStyle='#0284c7';rrPath(b,38,638,76,52,10);b.fill();
+ b.font=`800 15px ${FONT}`;b.fillStyle='#ffffff';b.textAlign='center';b.textBaseline='middle';
+ b.fillText('AI',76,655);
+ b.fillText('CARE',76,675);
+
+ // Pod 2 FAN / NET 라벨 뱃지
+ b.fillStyle='#f1f5f9';b.strokeStyle='#cbd5e1';b.lineWidth=1;
+ rrPath(b,572,632,52,28,6);b.fill();b.stroke();
+ rrPath(b,572,668,52,28,6);b.fill();b.stroke();
+ b.font=`800 13px ${FONT}`;b.fillStyle='#334155';b.textAlign='center';b.textBaseline='middle';
+ b.fillText('FAN',598,646);
+ b.fillText('NET',598,682);
+
+ // Pod 3 SSD / VRM / BRD 웰 배경
+ ['SSD','VRM','BRD'].forEach((lbl,i)=>{
+  const sx=990+i*88;
+  b.fillStyle='#f1f5f9';b.strokeStyle='#cbd5e1';b.lineWidth=1;
+  rrPath(b,sx,632,82,64,10);b.fill();b.stroke();
+  b.font=`800 13px ${FONT}`;b.fillStyle='#475569';b.textAlign='center';b.textBaseline='alphabetic';
+  b.fillText(lbl,sx+41,651);
+ });
+})();
+
+// ---- 센서 수신 ----
+function calmNumbers(now){
+ const all=now-lastNum>=CFG.number_interval*1000-60;if(all)lastNum=now;
+ for(const k of KEYS){
+  const e=E[k];if(!Number.isFinite(e)){D[k]=NaN;continue}
+  const [u,dz]=STEP[k];if(!Number.isFinite(D[k])){D[k]=Math.round(e/u)*u;continue}
+  if(!all)continue;
+  const net=k==='DOWN'||k==='UP',unit=net&&e>=1000?10:u;
+  if(Math.abs(e-D[k])>=(net?Math.max(dz,D[k]*0.05):dz)||((k.endsWith('LOAD')||k==='HOT')&&(e<0.5||e>99.4)))
+   D[k]=Math.round(e/unit)*unit;
+ }
+}
+window.feed=function(d){
+ if(!d||typeof d!=='object')return;
+ if(Array.isArray(d.drives))ARR.drives=d.drives;
+ if(d.uptime)TXT.uptime=d.uptime;
+ Object.assign(FROM,S);
+ for(const k of KEYS){
+  const v=Number.isFinite(d[k])?d[k]:NaN;
+  if(!Number.isFinite(FROM[k]))FROM[k]=first?0:v;
+  E[k]=Number.isFinite(v)?(Number.isFinite(E[k])?E[k]+(v-E[k])*CFG.smooth:v):NaN;
+  TO[k]=E[k];
+ }
+ first=false;t0=performance.now();calmNumbers(t0);
+ if(!ANIM){for(const k of KEYS)S[k]=TO[k];drawFrame(t0);}
+};
+window.setWeather=function(w){if(w&&typeof w==='object')Object.assign(W,w);};
+window.setVehicle=function(v){if(v&&typeof v==='object')V=v;};
+
+function drawWeatherDaylight(cx,cy,code,day,nSec){
+ ctx.save();ctx.translate(cx,cy);
+ const rot=nSec*0.45,sw=Math.sin(nSec*1.2);
+ const sun=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(rot);
+  ctx.fillStyle='#f59e0b';ctx.beginPath();ctx.arc(0,0,9.5,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#f59e0b';ctx.lineWidth=2.6;ctx.lineCap='round';
+  for(let i=0;i<8;i++){const a=i*Math.PI/4;ctx.beginPath();ctx.moveTo(Math.cos(a)*13,Math.sin(a)*13);ctx.lineTo(Math.cos(a)*19,Math.sin(a)*19);ctx.stroke()}
+  ctx.restore();
+ };
+ const moon=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(sw*0.08);
+  ctx.fillStyle='#2563eb';ctx.beginPath();ctx.arc(0,0,12,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(4.5,-3.5,9.5,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+ };
+ const cloud=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox+sw*1.4,oy);ctx.scale(sc,sc);
+  ctx.fillStyle='#7b8ca2';
+  ctx.beginPath();ctx.arc(-8,2,8.5,0,Math.PI*2);ctx.arc(1,-3,10.5,0,Math.PI*2);ctx.arc(10,3,8,0,Math.PI*2);ctx.fillRect(-9,2,20,8.5);ctx.fill();
+  ctx.restore();
+ };
+ if(code<=1){day?sun(0,0,1):moon(0,0,1)}
+ else if(code===2){day?sun(8,-6,0.68):moon(8,-6,0.72);cloud(-2,3,0.92)}
+ else if(code===3){cloud(0,2,1)}
+ else if(code<=48){cloud(0,-3,0.9);ctx.strokeStyle='#64748b';ctx.lineWidth=2.5;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(-11,9);ctx.lineTo(11,9);ctx.moveTo(-8,14);ctx.lineTo(12,14);ctx.stroke()}
+ else if(code<=67||(code>=80&&code<=82)){cloud(0,-3,0.9);ctx.strokeStyle='#0284c7';ctx.lineWidth=2.5;ctx.lineCap='round';const ph=(nSec*1.8)%1;[-7,1,9].forEach(rx=>{ctx.beginPath();ctx.moveTo(rx-ph*2,7+ph*7);ctx.lineTo(rx-3-ph*2,14+ph*7);ctx.stroke()})}
+ else if(code<=86){cloud(0,-3,0.9);ctx.fillStyle='#38bdf8';const ph=(nSec*0.9)%1;[-8,0,9].forEach((sx,i)=>{ctx.beginPath();ctx.arc(sx+Math.sin(nSec*2+i)*1.5,9+((ph+i*0.33)%1)*9,2.2,0,Math.PI*2);ctx.fill()})}
+ else{cloud(0,-3,0.9);ctx.fillStyle='#f59e0b';ctx.beginPath();ctx.moveTo(1,3);ctx.lineTo(-4,13);ctx.lineTo(0,13);ctx.lineTo(-3,21);ctx.lineTo(7,10);ctx.lineTo(2,10);ctx.closePath();ctx.fill()}
+ ctx.restore();
+}
+
+// ---- 탑다운 EV 실루엣 + 스케이트보드 고전압 배터리 팩 (상시 BMS/버스바 애니메이션 포함) ----
+function drawEvChassis(cx,cy,socFrac,hasV,chrg,keyOn,nSec){
+ ctx.save();ctx.translate(cx,cy);ctx.scale(0.84,0.84);
+
+ const breath=ANIM?(0.5+0.5*Math.sin(nSec*2.2)):0.5;
+ const auraCol=!hasV?'rgba(148,163,184,0.12)'
+  :chrg>0?`rgba(0,184,148,${(0.12+0.10*breath).toFixed(3)})`
+  :keyOn?`rgba(2,132,199,${(0.12+0.09*breath).toFixed(3)})`
+  :`rgba(14,165,160,${(0.06+0.06*breath).toFixed(3)})`;
+ ctx.fillStyle=auraCol;rrPath(ctx,-178,-62,356,124,42);ctx.fill();
+
+ // ADAS / 텔레메트리 파동 링 (차체 외곽에서 부드럽게 확산)
+ if(hasV&&ANIM){
+  const ringCol=chrg>0?'#00b894':keyOn?'#0284c7':'#0ea5a0';
+  [0,0.5].forEach(off=>{
+   const w=((nSec*0.38)+off)%1,sc=1+w*0.24;
+   ctx.save();ctx.scale(sc,sc);
+   ctx.strokeStyle=ringCol;ctx.globalAlpha=(1-w)*(1-w)*0.28;ctx.lineWidth=1.8;
+   rrPath(ctx,-172,-60,344,120,44);ctx.stroke();
+   ctx.restore();
+  });
+  ctx.globalAlpha=1;
+ }
+
+ ctx.save();rrPath(ctx,-210,-105,420,210,12);ctx.clip();
+ const laneOff=keyOn&&ANIM?(nSec*110)%64:0;
+ ctx.strokeStyle=keyOn?'rgba(2,132,199,0.22)':'rgba(148,163,184,0.22)';ctx.lineWidth=2;
+ for(let lx=-220-laneOff;lx<240;lx+=64){
+  ctx.beginPath();ctx.moveTo(lx,-94);ctx.lineTo(lx+28,-94);ctx.moveTo(lx,94);ctx.lineTo(lx+28,94);ctx.stroke();
+ }
+ ctx.restore();
+
+ ctx.fillStyle='#1e293b';
+ [[-108,-74],[76,-74],[-108,58],[76,58]].forEach(([wx,wy])=>{rrPath(ctx,wx,wy,54,16,5);ctx.fill();});
+
+ const bodyG=ctx.createLinearGradient(-168,-70,168,70);
+ bodyG.addColorStop(0,'#e2e8f0');bodyG.addColorStop(0.5,'#ffffff');bodyG.addColorStop(1,'#dbe5f0');
+ ctx.fillStyle=bodyG;ctx.strokeStyle='#94a3b8';ctx.lineWidth=2;
+ ctx.beginPath();
+ ctx.moveTo(-148,-54);
+ ctx.quadraticCurveTo(-168,-52,-168,0);
+ ctx.quadraticCurveTo(-168,52,-148,54);
+ ctx.lineTo(118,54);
+ ctx.quadraticCurveTo(164,52,168,0);
+ ctx.quadraticCurveTo(164,-52,118,-54);
+ ctx.closePath();ctx.fill();ctx.stroke();
+
+ ctx.fillStyle='#cbd5e1';ctx.strokeStyle='#94a3b8';ctx.lineWidth=1.2;
+ rrPath(ctx,46,-68,18,14,4);ctx.fill();ctx.stroke();
+ rrPath(ctx,46,54,18,14,4);ctx.fill();ctx.stroke();
+
+ // 전면 픽셀 헤드라이트 + 전방 라이트 콘 / 후면 테일라이트 호흡
+ if(ANIM){
+  const beamA=keyOn?(0.18+0.07*breath):(0.07+0.05*breath);
+  ctx.fillStyle=`rgba(56,189,248,${beamA.toFixed(3)})`;
+  ctx.beginPath();ctx.moveTo(164,-40);ctx.lineTo(232,-62);ctx.lineTo(232,-18);ctx.closePath();ctx.fill();
+  ctx.beginPath();ctx.moveTo(164,40);ctx.lineTo(232,18);ctx.lineTo(232,62);ctx.closePath();ctx.fill();
+ }
+ ctx.fillStyle='#0284c7';
+ for(let i=0;i<3;i++){rrPath(ctx,150+i*4,-44+i*5,6,9,2);ctx.fill();rrPath(ctx,150+i*4,35-i*5,6,9,2);ctx.fill();}
+ ctx.fillStyle=chrg>0?'#00b894':'#e11d48';
+ ctx.globalAlpha=ANIM?(0.65+0.35*breath):1;
+ for(let y=-42;y<=34;y+=12){rrPath(ctx,-164,y,5,8,2);ctx.fill();}
+ ctx.globalAlpha=1;
+
+ // 앞/뒤 전기 모터 구동 유닛(내부 회전 로터) & 고전압 버스바 배선 + 다중 펄스 오브
+ const busCol=chrg>0?'#00b894':keyOn?'#0284c7':'#475569';
+ ctx.strokeStyle=busCol;ctx.lineWidth=2.5;
+ ctx.beginPath();
+ ctx.moveTo(-152,0);ctx.lineTo(-108,0);
+ ctx.moveTo(100,0);ctx.lineTo(132,0);
+ ctx.stroke();
+ if(hasV&&ANIM){
+  const pCol=chrg>0?'#00b894':keyOn?'#0284c7':'#2dd4bf';
+  [0,0.33,0.66].forEach(off=>{
+   const ph=((nSec*(chrg>0?1.1:keyOn?1.3:0.5))+off)%1;
+   const rx=chrg>0?(-152+44*ph):keyOn?(-108-44*ph):(-152+44*ph);
+   const fx=chrg>0?(132-32*ph):(100+32*ph);
+   ctx.fillStyle=pCol;ctx.globalAlpha=0.45+0.55*Math.sin(ph*Math.PI);
+   ctx.beginPath();ctx.arc(rx,0,3.2,0,Math.PI*2);ctx.arc(fx,0,3.2,0,Math.PI*2);ctx.fill();
+  });
+  ctx.globalAlpha=1;
+ }
+ [[-132,-18],[-132,-18],[118,-18]].slice(1).forEach((_,idx)=>{
+  const mx=idx===0?-132:118;
+  ctx.fillStyle='#334155';ctx.strokeStyle=busCol;ctx.lineWidth=1.4;
+  rrPath(ctx,mx,-18,22,36,4);ctx.fill();ctx.stroke();
+  ctx.save();ctx.translate(mx+11,0);if(ANIM)ctx.rotate(nSec*(keyOn?6:2.2)*(idx===0?1:-1));
+  ctx.strokeStyle='#94a3b8';ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.moveTo(-6,0);ctx.lineTo(6,0);ctx.moveTo(0,-6);ctx.lineTo(0,6);ctx.stroke();
+  ctx.restore();
+ });
+
+ // 보닛 에어로 라인 & 전·후면 글래스 아크
+ ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1.4;
+ ctx.beginPath();ctx.moveTo(108,-38);ctx.lineTo(148,-28);ctx.moveTo(108,38);ctx.lineTo(148,28);ctx.stroke();
+ ctx.fillStyle='#1e293b';
+ ctx.beginPath();ctx.moveTo(96,-42);ctx.quadraticCurveTo(122,-40,126,0);ctx.quadraticCurveTo(122,40,96,42);ctx.lineTo(96,-42);ctx.fill();
+ ctx.beginPath();ctx.moveTo(-112,-38);ctx.quadraticCurveTo(-136,-35,-138,0);ctx.quadraticCurveTo(-136,35,-112,38);ctx.lineTo(-112,-38);ctx.fill();
+
+ ctx.fillStyle='#0f172a';ctx.strokeStyle='#475569';ctx.lineWidth=1.5;
+ rrPath(ctx,-114,-44,218,88,16);ctx.fill();ctx.stroke();
+
+ const cols=10,rows=2,cw=17,ch=28,cg=3.5,bx0=-102,by0=-31;
+ const totCells=cols*rows,litCells=hasV?Math.round(socFrac*totCells):0;
+ const colFill=socFrac<0.2?'#e11d48':socFrac<0.4?'#f59e0b':'#00c48c';
+ const litCols=Math.max(1,Math.ceil(litCells/rows));
+ const swDir=(keyOn&&chrg===0)?-1:1;
+ const swSpd=chrg>0?5.5:keyOn?5.0:2.2;
+ const rawPos=(nSec*swSpd)%(litCols+2)-1;
+ const pulseCol=swDir>0?rawPos:(litCols-1-rawPos);
+ const scanX=-150+((nSec*0.24)%1)*315;
+ for(let r=0;r<rows;r++){
+  for(let c=0;c<cols;c++){
+   const idx=c*rows+r,cx2=bx0+c*(cw+cg),cy2=by0+r*(ch+6);
+   const on=idx<litCells;
+   ctx.fillStyle=on?colFill:'#1e293b';
+   rrPath(ctx,cx2,cy2,cw,ch,3);ctx.fill();
+   if(on&&ANIM){
+    const dCol=Math.abs(c-pulseCol);
+    const dScan=Math.abs((cx2+cw*0.5)-scanX);
+    const scanGlow=dScan<22?Math.exp(-(dScan*dScan)/160)*0.42:0;
+    const glow=Math.min(0.62,(dCol<1.6?Math.exp(-dCol*dCol*1.4)*(chrg>0?0.48:keyOn?0.42:0.30):0)+scanGlow);
+    if(glow>0.02){ctx.fillStyle=`rgba(255,255,255,${glow.toFixed(3)})`;rrPath(ctx,cx2,cy2,cw,ch,3);ctx.fill();}
+   }
+  }
+ }
+
+ // 홀로그래픽 수직 BMS 스캔 빔
+ if(hasV&&ANIM){
+  ctx.save();rrPath(ctx,-114,-44,218,88,16);ctx.clip();
+  const sG=ctx.createLinearGradient(scanX-32,0,scanX+2,0);
+  sG.addColorStop(0,'rgba(0,229,160,0)');sG.addColorStop(1,'rgba(56,189,248,0.28)');
+  ctx.fillStyle=sG;ctx.fillRect(scanX-32,-44,34,88);
+  ctx.fillStyle='rgba(224,242,254,0.85)';ctx.fillRect(scanX-1,-44,2,88);
+  ctx.restore();
+ }
+
+ if(chrg>0){
+  ctx.strokeStyle='#00b894';ctx.lineWidth=3.2;ctx.lineCap='round';ctx.lineJoin='round';
+  const shift=ANIM?(nSec*26)%18:0;
+  for(let k=0;k<3;k++){
+   const ax=-202+k*12+shift*0.6;
+   ctx.globalAlpha=0.45+k*0.25;
+   ctx.beginPath();ctx.moveTo(ax-6,-7);ctx.lineTo(ax,0);ctx.lineTo(ax-6,7);ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+ }
+ if(keyOn&&chrg===0){
+  ctx.strokeStyle='#0284c7';ctx.lineWidth=3.2;ctx.lineCap='round';ctx.lineJoin='round';
+  const shift=ANIM?(nSec*28)%18:0;
+  for(let k=0;k<3;k++){
+   const ax=174+k*12+shift*0.6;
+   ctx.globalAlpha=0.85-k*0.22;
+   ctx.beginPath();ctx.moveTo(ax-5,-7);ctx.lineTo(ax+1,0);ctx.lineTo(ax-5,7);ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+ }
+ ctx.restore();
+}
+
+function drawFrame(now){
+ const dt=clamp((now-prevT)*0.001,0.001,0.08);prevT=now;
+ const nSec=now*0.001,d=new Date(),z=n=>String(n).padStart(2,'0');
+ ctx.drawImage(bgCv,0,0);
+
+ // ---- 0. 배경 부유 마이크로 스파크 & 상단 앰비언트 라이트 스트립 ----
+ if(ANIM){
+  SPARKS.forEach((sp,i)=>{
+   const sy=90+((sp.y-nSec*sp.sp)%520+520)%520;
+   const sx=sp.x+Math.sin(nSec*0.9+sp.ph)*10;
+   ctx.fillStyle=i%2===0?'rgba(0,184,148,0.16)':'rgba(2,132,199,0.16)';
+   ctx.beginPath();ctx.arc(sx,sy,sp.r,0,Math.PI*2);ctx.fill();
+  });
+  const hPh=(nSec*0.35)%1,lw=240;
+  const lx1=960-hPh*960,lx2=960+hPh*960;
+  const gL=ctx.createLinearGradient(lx1-lw,71,lx1,71);
+  gL.addColorStop(0,'rgba(0,184,148,0)');gL.addColorStop(0.5,'rgba(0,184,148,0.75)');gL.addColorStop(1,'rgba(0,184,148,0)');
+  ctx.fillStyle=gL;ctx.fillRect(Math.max(0,lx1-lw),70.5,lw,2.2);
+  const gR=ctx.createLinearGradient(lx2,71,lx2+lw,71);
+  gR.addColorStop(0,'rgba(2,132,199,0)');gR.addColorStop(0.5,'rgba(2,132,199,0.75)');gR.addColorStop(1,'rgba(2,132,199,0)');
+  ctx.fillStyle=gR;ctx.fillRect(lx2,70.5,Math.min(1920-lx2,lw),2.2);
+ }
+
+ // ---- 1. 상단 파노라마 리본 ----
+ const veh=(V&&V.vehicle)||{};
+ const hasV=Boolean(V&&V.connected);
+ const chrg=V?(V.chrg_status||0):0;
+ const keyOn=Boolean(V&&V.key_status);
+ if(ANIM){
+  evRingAng+=(chrg>0?0.75:keyOn?0.55:0.22)*dt;
+  evOuterAng+=(chrg>0?0.50:keyOn?0.35:0.14)*dt;
+  const peakPc=clamp(Math.max(S.CPULOAD||0,S.GPULOAD||0)/100,0,1);
+  pcRingAng+=(0.28+peakPc*2.1)*dt;
+  pcOuterAng+=(0.18+peakPc*1.35)*dt;
+  fanAng+=(2.6+clamp(((S.CPUFAN||600)+(S.FAN1||600))/680,0.6,10))*dt;
+ }
+
+ const gears=['P','R','N','D'];
+ const activeGear=hasV&&keyOn&&chrg===0?'D':'P';
+ gears.forEach((g,i)=>{
+  const gx=24+i*32;
+  const on=g===activeGear;
+  if(on){
+   ctx.fillStyle=activeGear==='D'?'#0284c7':'#0f172a';
+   rrPath(ctx,gx,18,30,36,8);ctx.fill();
+  }
+  ctx.font=`800 19px ${FONT}`;ctx.fillStyle=on?'#ffffff':'#94a3b8';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(g,gx+15,36);
+ });
+
+ fitText(hasV?(veh.model||'전기차'):'B-Lifecare 연동 대기',164,44,300,23,16,800,'#0f172a','left','alphabetic');
+ const syncTxt=V?(V.demo?`DEMO · ${V.updated||''}`:(V.updated?`SYNC ${V.updated}`:(V.status||''))):'연동 설정';
+ ctx.fillStyle=V&&V.demo?'#e0f2fe':'#f1f5f9';ctx.strokeStyle=V&&V.demo?'#7dd3fc':'#cbd5e1';ctx.lineWidth=1.2;
+ rrPath(ctx,476,19,130,34,8);ctx.fill();ctx.stroke();
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle=V&&V.demo?'#0369a1':'#334155';ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(syncTxt,541,36);
+
+ if(CFG.weather!==false){
+  const ok=Number.isFinite(W.temp)&&Number.isFinite(W.code);
+  drawWeatherDaylight(654,36,ok?W.code:0,W.day!==false,nSec);
+  const wTop=(W.city||'')+(ok?` ${W.text||WTXT(W.code)} · ${Math.round(W.temp)}°`:' 날씨 대기');
+  fitText(wTop,684,32,352,21,15,800,'#0f172a','left','alphabetic');
+  if(ok&&W.sub){ctx.font=`700 15px ${FONT}`;ctx.fillStyle='#475569';ctx.textAlign='left';ctx.fillText(W.sub,684,55);}
+ }
+ if(hasV&&Number.isFinite(V.weather_eff)){
+  ctx.fillStyle='#ecfdf5';ctx.strokeStyle='#6ee7b7';ctx.lineWidth=1.2;
+  rrPath(ctx,1050,18,152,36,8);ctx.fill();ctx.stroke();
+  ctx.font=`800 15px ${FONT}`;ctx.fillStyle='#047857';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(`기온효율 ${Math.round(V.weather_eff)}%`,1126,36);
+ }
+
+ fitText(TXT.uptime||'--',1236,55,226,23,16,800,'#0f172a','left','alphabetic');
+ const dow='일월화수목금토'[d.getDay()]+'요일';
+ ctx.font=`800 40px ${MONO}`;ctx.fillStyle='#0f172a';ctx.textAlign='right';
+ ctx.fillText(`${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`,1896,42);
+ ctx.font=`700 15px ${FONT}`;ctx.fillStyle='#475569';
+ ctx.fillText(`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} (${dow})`,1896,63);
+
+ // ---- 2. Zone 1: 좌측 EV 정밀 클러스터 다이얼 ----
+ const targetSoc=hasV&&Number.isFinite(V.soc)?clamp(V.soc,0,100):0;
+ if(!Number.isFinite(vSocSmooth))vSocSmooth=targetSoc;
+ else vSocSmooth+=((targetSoc-vSocSmooth)*(ANIM?0.12:1));
+ const socCol=!hasV?'#94a3b8':targetSoc<20?'#e11d48':targetSoc<40?'#d97706':'#00b894';
+
+ const sohcStr=hasV&&Number.isFinite(V.sohc)?`SOHC ${V.sohc.toFixed(1)}%${V.sohc_status?' · '+V.sohc_status:''}`:'SOHC --%';
+ ctx.fillStyle='#ecfdf5';ctx.strokeStyle='#6ee7b7';ctx.lineWidth=1.2;
+ rrPath(ctx,342,94,194,32,8);ctx.fill();ctx.stroke();
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle='#047857';ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(sohcStr,439,110);
+
+ const gx=290,gy=298,gr=129,a0=Math.PI*0.75,aSpan=Math.PI*1.5;
+ const frac=clamp(vSocSmooth/100,0,1);
+
+ // 이중 역회전 브래킷 & 내부 점선 링 + 중앙 호흡 광채
+ if(ANIM){
+  // 외곽 회전 3분할 아크 브래킷 (시계 방향)
+  ctx.save();ctx.translate(gx,gy);ctx.rotate(evOuterAng);
+  ctx.strokeStyle=hasV?'rgba(2,132,199,0.34)':'rgba(148,163,184,0.22)';ctx.lineWidth=2.5;ctx.lineCap='round';
+  for(let k=0;k<3;k++){
+   const sa=k*(Math.PI*2/3);
+   ctx.beginPath();ctx.arc(0,0,156,sa,sa+0.52);ctx.stroke();
+  }
+  ctx.restore();
+
+  // 내부 역회전 정밀 점선 링 (반시계 방향)
+  ctx.save();ctx.translate(gx,gy);ctx.rotate(-evRingAng);
+  ctx.setLineDash([6,9]);ctx.strokeStyle=hasV?'rgba(0,184,148,0.30)':'rgba(148,163,184,0.2)';ctx.lineWidth=1.6;
+  ctx.beginPath();ctx.arc(0,0,103,0,Math.PI*2);ctx.stroke();
+  ctx.setLineDash([]);ctx.restore();
+
+  // 중앙 다이얼 페이스 미세 호흡 광채
+  if(hasV){
+   const fg=ctx.createRadialGradient(gx,gy,12,gx,gy,96);
+   const ga=(0.05+0.055*Math.sin(nSec*2.4)).toFixed(3);
+   fg.addColorStop(0,chrg>0?`rgba(0,184,148,${ga})`:`rgba(2,132,199,${ga})`);
+   fg.addColorStop(1,'rgba(255,255,255,0)');
+   ctx.fillStyle=fg;ctx.beginPath();ctx.arc(gx,gy,96,0,Math.PI*2);ctx.fill();
+  }
+ }
+
+ if(hasV&&frac>0.005){
+  // 광채 언더레이 + 그라데이션 세그먼트 아크
+  ctx.lineCap='round';
+  ctx.strokeStyle=targetSoc<20?'rgba(225,29,72,0.16)':targetSoc<40?'rgba(217,119,6,0.16)':'rgba(0,184,148,0.16)';
+  ctx.lineWidth=30;
+  ctx.beginPath();ctx.arc(gx,gy,gr,a0,a0+aSpan*frac);ctx.stroke();
+
+  const arcG=ctx.createLinearGradient(gx-140,gy+100,gx+140,gy-100);
+  if(targetSoc<20){arcG.addColorStop(0,'#fb7185');arcG.addColorStop(1,'#e11d48');}
+  else if(targetSoc<40){arcG.addColorStop(0,'#fbbf24');arcG.addColorStop(1,'#d97706');}
+  else{arcG.addColorStop(0,'#0284c7');arcG.addColorStop(0.55,'#00b894');arcG.addColorStop(1,'#10b981');}
+  ctx.strokeStyle=arcG;ctx.lineWidth=20;
+  ctx.beginPath();ctx.arc(gx,gy,gr,a0,a0+aSpan*frac);ctx.stroke();
+
+  // 아크 위를 흐르는 3단 스태거드 혜성 웨이브
+  if(ANIM){
+   const dir=(keyOn&&chrg===0)?-1:1,spd=chrg>0?0.72:keyOn?0.58:0.32;
+   [0,0.33,0.66].forEach(off=>{
+    const rawP=(nSec*spd+off)%1,prog=dir>0?rawP:(1-rawP);
+    const pa=a0+aSpan*frac*prog;
+    ctx.strokeStyle='rgba(255,255,255,0.58)';ctx.lineWidth=18;ctx.lineCap='round';
+    ctx.beginPath();ctx.arc(gx,gy,gr,Math.max(a0,pa-0.065),Math.min(a0+aSpan*frac,pa+0.065));ctx.stroke();
+   });
+  }
+
+  // 5% 간격 디지털 세그먼트 컷
+  ctx.strokeStyle='#ffffff';ctx.lineWidth=2.2;ctx.lineCap='butt';
+  for(let p=5;p<vSocSmooth-1;p+=5){
+   const sa=a0+aSpan*(p/100);
+   ctx.beginPath();ctx.moveTo(gx+Math.cos(sa)*(gr-11),gy+Math.sin(sa)*(gr-11));ctx.lineTo(gx+Math.cos(sa)*(gr+11),gy+Math.sin(sa)*(gr+11));ctx.stroke();
+  }
+
+  // 활성 아크 끝단 발광 팁 + 2중 파문 링
+  const endA=a0+aSpan*frac;
+  const ex=gx+Math.cos(endA)*gr,ey=gy+Math.sin(endA)*gr;
+  if(ANIM){
+   [0,0.5].forEach(off=>{
+    const rip=(nSec*0.75+off)%1;
+    ctx.strokeStyle=socCol;ctx.globalAlpha=(1-rip)*0.40;ctx.lineWidth=2.2;
+    ctx.beginPath();ctx.arc(ex,ey,11+rip*11,0,Math.PI*2);ctx.stroke();
+   });
+   ctx.globalAlpha=1;
+  }
+  ctx.fillStyle=socCol;ctx.beginPath();ctx.arc(ex,ey,11,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(ex,ey,5,0,Math.PI*2);ctx.fill();
+ }
+
+ // 목표 SoC 외곽 삼각 포인터
+ const tSoc=hasV&&Number.isFinite(V.alarm_target_soc)?clamp(V.alarm_target_soc,10,100):80;
+ const ta=a0+aSpan*(tSoc/100);
+ ctx.save();ctx.translate(gx+Math.cos(ta)*(gr+13),gy+Math.sin(ta)*(gr+13));ctx.rotate(ta+Math.PI*0.5);
+ ctx.fillStyle='#0f172a';ctx.strokeStyle='#ffffff';ctx.lineWidth=1.5;
+ ctx.beginPath();ctx.moveTo(0,5);ctx.lineTo(-6,-7);ctx.lineTo(6,-7);ctx.closePath();ctx.fill();ctx.stroke();
+ ctx.restore();
+
+ // 다이얼 중앙 번개 아이브로우(맥박 스케일) + SoC + 구분선 + 주행가능거리
+ const bSc=ANIM?(1+0.12*Math.sin(nSec*3.2)):1;
+ ctx.save();ctx.translate(gx-64,gy-64);ctx.scale(bSc,bSc);
+ ctx.fillStyle=socCol;
+ ctx.beginPath();ctx.moveTo(2,-7);ctx.lineTo(-4,1);ctx.lineTo(1,1);ctx.lineTo(-2,8);ctx.lineTo(5,-1);ctx.lineTo(0,-1);ctx.closePath();ctx.fill();
+ ctx.restore();
+ ctx.font=`800 12px ${MONO}`;ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.textBaseline='middle';
+ ctx.fillText('STATE OF CHARGE',gx-52,gy-64);
+
+ const socTxt=hasV?String(Math.round(targetSoc)):'--';
+ ctx.font=`800 84px ${FONT}`;const sw=ctx.measureText(socTxt).width;
+ ctx.fillStyle='#0f172a';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText(socTxt,gx-(sw+32)*0.5,gy+6);
+ ctx.font=`800 32px ${FONT}`;ctx.fillStyle=socCol;
+ ctx.fillText('%',gx-(sw+32)*0.5+sw+4,gy+6);
+
+ ctx.fillStyle='#dce5ef';ctx.fillRect(gx-52,gy+20,104,1.5);
+ ctx.fillStyle=socCol;ctx.fillRect(gx-18,gy+19.5,36,2.5);
+
+ ctx.font=`800 33px ${FONT}`;ctx.fillStyle='#0284c7';ctx.textAlign='center';
+ ctx.fillText(hasV&&Number.isFinite(V.range_km)?`${Math.round(V.range_km)} km`:'-- km',gx,gy+58);
+
+ // 하단 캡슐 상태 배지 (0 / 100 눈금 사이 중앙 정돈 + LED 펄스)
+ const stMeta=!hasV?{t:'연동 대기',bg:'#f1f5f9',bd:'#cbd5e1',fg:'#475569',dot:'#94a3b8'}
+  :chrg===1?{t:'⚡ 급속 충전 중',bg:'#fef3c7',bd:'#f59e0b',fg:'#b45309',dot:'#f59e0b'}
+  :chrg===2?{t:'⚡ 완속 충전 중',bg:'#d1fae5',bd:'#10b981',fg:'#047857',dot:'#10b981'}
+  :keyOn?{t:'주행 중 · DRIVE',bg:'#e0f2fe',bd:'#0284c7',fg:'#0369a1',dot:'#0284c7'}
+  :{t:`주차 대기 · 목표 ${tSoc}%`,bg:'#f1f5f9',bd:'#cbd5e1',fg:'#1e293b',dot:'#00b894'};
+ ctx.fillStyle=stMeta.bg;ctx.strokeStyle=stMeta.bd;ctx.lineWidth=1.4;
+ rrPath(ctx,gx-104,gy+103,208,32,16);ctx.fill();ctx.stroke();
+ if(hasV&&ANIM){
+  const ledR=4.5+((nSec*0.9)%1)*5;
+  ctx.fillStyle=stMeta.dot;ctx.globalAlpha=(1-(nSec*0.9)%1)*0.45;
+  ctx.beginPath();ctx.arc(gx-86,gy+119,ledR,0,Math.PI*2);ctx.fill();
+  ctx.globalAlpha=1;
+ }
+ ctx.fillStyle=stMeta.dot;ctx.beginPath();ctx.arc(gx-86,gy+119,4.5,0,Math.PI*2);ctx.fill();
+ ctx.font=`800 14px ${FONT}`;ctx.fillStyle=stMeta.fg;ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(stMeta.t,gx+7,gy+119);
+
+ // 하단 3열 EV 텔레메트리 카드 (비율 게이지/알약 포함)
+ const tx0=40,ty0=468;
+ // Card 0: 평균 전비
+ ctx.font=`800 14px ${FONT}`;ctx.fillStyle='#475569';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText('평균 전비',tx0+14,ty0+30);
+ const eStr=hasV&&Number.isFinite(V.eff_avg)?V.eff_avg.toFixed(1):'--';
+ ctx.font=`800 32px ${FONT}`;ctx.fillStyle='#0284c7';ctx.fillText(eStr,tx0+14,ty0+72);
+ const eW=ctx.measureText(eStr).width;
+ ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#64748b';ctx.fillText('km/kWh',tx0+14+eW+5,ty0+72);
+ ctx.fillStyle='#e0f2fe';rrPath(ctx,tx0+12,ty0+88,136,24,6);ctx.fill();
+ fitText(`최근 ${hasV&&Number.isFinite(V.eff_last)?V.eff_last.toFixed(1):'--'} km/kWh`,tx0+80,ty0+104,126,13,11,700,'#0369a1','center','alphabetic');
+
+ const clipBarGlow=(bx,by,bw,bh,r,col,speed,wPill=26)=>{
+  ctx.fillStyle=col;rrPath(ctx,bx,by,bw,bh,r);ctx.fill();
+  if(ANIM&&bw>20){
+   ctx.save();rrPath(ctx,bx,by,bw,bh,r);ctx.clip();
+   const sx=bx-wPill+((nSec*speed)%1)*(bw+wPill*2);
+   ctx.fillStyle='rgba(255,255,255,0.44)';rrPath(ctx,sx,by,wPill,bh,r);ctx.fill();
+   ctx.restore();
+  }
+ };
+
+ // Card 1: 수명 점수
+ const tx1=40+168;
+ ctx.font=`800 14px ${FONT}`;ctx.fillStyle='#475569';ctx.textAlign='left';
+ ctx.fillText('수명 점수',tx1+14,ty0+30);
+ fitText(hasV&&Number.isFinite(V.life_score)?`${V.life_score.toFixed(1)}점`:'--',tx1+14,ty0+70,132,30,18,800,'#059669','left','alphabetic');
+ ctx.fillStyle='#e2e8f0';rrPath(ctx,tx1+14,ty0+82,132,6,3);ctx.fill();
+ if(hasV&&Number.isFinite(V.life_score)){
+  clipBarGlow(tx1+14,ty0+82,Math.max(8,132*clamp(V.life_score/100,0,1)),6,3,'#059669',0.28,22);
+ }
+ fitText(hasV&&Number.isFinite(V.rank_per)?`상위 ${V.rank_per.toFixed(1)}%`:'대기',tx1+14,ty0+108,132,14,12,700,'#475569','left','alphabetic');
+
+ // Card 2: 가용 용량
+ const tx2=40+336;
+ ctx.font=`800 14px ${FONT}`;ctx.fillStyle='#475569';ctx.textAlign='left';
+ ctx.fillText('가용 용량',tx2+14,ty0+30);
+ fitText(hasV&&Number.isFinite(V.energy_kwh)?`${V.energy_kwh.toFixed(1)} kWh`:'--',tx2+14,ty0+70,132,26,17,800,'#0f172a','left','alphabetic');
+ ctx.fillStyle='#e2e8f0';rrPath(ctx,tx2+14,ty0+82,132,6,3);ctx.fill();
+ if(hasV&&Number.isFinite(V.energy_kwh)){
+  const spec=V.energy_spec_kwh||77.4;
+  clipBarGlow(tx2+14,ty0+82,Math.max(8,132*clamp(V.energy_kwh/spec,0,1)),6,3,'#0f766e',0.24,22);
+ }
+ fitText(hasV&&Number.isFinite(veh.odometer)?`누적 ${Math.round(veh.odometer/1000*10)/10}k km`:'대기',tx2+14,ty0+108,132,14,12,700,'#475569','left','alphabetic');
+
+ // ---- 3. Zone 2: 중앙 EV 섀시 + 충전습관/RUL ----
+ drawEvChassis(960,238,frac,hasV,chrg,keyOn,nSec);
+
+ ctx.textBaseline='alphabetic';
+ ctx.textAlign='left';
+ ctx.font=`800 33px ${FONT}`;ctx.fillStyle='#0f172a';
+ ctx.fillText(hasV&&Number.isFinite(V.pack_v)?`${V.pack_v.toFixed(1)} V`:'-- V',600,154);
+ ctx.font=`800 28px ${FONT}`;ctx.fillStyle='#0284c7';
+ ctx.fillText(hasV&&Number.isFinite(V.temp_min)?`${V.temp_min.toFixed(1)}° ~ ${V.temp_max.toFixed(1)}°C`:'-- °C',600,368);
+
+ ctx.textAlign='right';
+ ctx.font=`800 26px ${FONT}`;ctx.fillStyle='#0f172a';
+ ctx.fillText(hasV&&Number.isFinite(V.cell_max_v)?`${V.cell_max_v.toFixed(3)} / ${V.cell_min_v.toFixed(3)} V`:'-- V',1320,152);
+ if(hasV&&Number.isFinite(V.cell_diff_mv)){
+  ctx.font=`800 16px ${MONO}`;ctx.fillStyle='#0284c7';
+  ctx.fillText(`셀 편차 Δ${V.cell_diff_mv} mV`,1320,175);
+ }
+ const dtc=V?V.dtc_cnt:null;
+ ctx.font=`800 25px ${FONT}`;ctx.fillStyle=(dtc||0)>0?'#e11d48':'#059669';
+ ctx.fillText(hasV&&Number.isFinite(V.isolation_kohm)?`${Math.round(V.isolation_kohm).toLocaleString()} kΩ · DTC ${dtc??0}`:'-- kΩ',1320,368);
+
+ const slow=V&&Number.isFinite(V.slow_cnt)?V.slow_cnt:0;
+ const fast=V&&Number.isFinite(V.fast_cnt)?V.fast_cnt:0;
+ const totC=slow+fast,slowPct=totC>0?Math.round(slow*100/totC):0;
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle='#0284c7';ctx.textAlign='right';
+ ctx.fillText(hasV&&Number.isFinite(V.regen_eff)?`회생효율 ${V.regen_eff.toFixed(1)}%`:'회생 --%',934,434);
+
+ ctx.font=`800 16px ${FONT}`;ctx.fillStyle='#047857';ctx.textAlign='left';
+ ctx.fillText(hasV&&totC>0?`완속 ${slow}회 (${slowPct}%)`:'완속 --',592,468);
+ ctx.fillStyle='#b45309';ctx.textAlign='right';
+ ctx.fillText(hasV&&totC>0?`급속 ${fast}회 (${100-slowPct}%)`:'급속 --',934,468);
+ ctx.fillStyle='#e2e8f0';rrPath(ctx,592,480,342,13,6.5);ctx.fill();
+ if(hasV&&totC>0){
+  const swPx=Math.max(12,342*(slow/totC));
+  clipBarGlow(592,480,swPx,13,6.5,'#00b894',0.26,28);
+  if(fast>0){ctx.fillStyle='#f59e0b';rrPath(ctx,592+swPx-4,480,342-swPx+4,13,4);ctx.fill();}
+ }
+ const sBar=(y,lbl,val,col,spd)=>{
+  ctx.font=`700 15px ${FONT}`;ctx.fillStyle='#334155';ctx.textAlign='left';ctx.fillText(lbl,592,y);
+  ctx.font=`800 16px ${MONO}`;ctx.fillStyle='#0f172a';ctx.textAlign='right';ctx.fillText(hasV&&Number.isFinite(val)?val.toFixed(1):'--',934,y);
+  ctx.fillStyle='#e2e8f0';rrPath(ctx,592,y+7,342,9,4.5);ctx.fill();
+  if(hasV&&Number.isFinite(val))clipBarGlow(592,y+7,Math.max(10,342*clamp(val/100,0,1)),9,4.5,col,spd,24);
+ };
+ sBar(528,'충전 스트레스 지수',V?V.stress_chg:null,'#00b894',0.22);
+ sBar(572,'주행 스트레스 지수',V?V.stress_drv:null,'#0284c7',0.29);
+
+ const rul=hasV&&Array.isArray(V.rul)?V.rul:[];
+ if(rul.length>=2){
+  const rx0=1012,rx1=1306,ry0=474,ry1=524;
+  ctx.strokeStyle='#dce5ef';ctx.lineWidth=1.2;
+  ctx.beginPath();ctx.moveTo(rx0,ry1);ctx.lineTo(rx1,ry1);ctx.stroke();
+  const pts=rul.map((p,i)=>({x:rx0+i*((rx1-rx0)/(rul.length-1)),y:ry0+(1-clamp((p[1]-70)/30,0,1))*(ry1-ry0),yr:p[0],v:p[1]}));
+  // 곡선 하단 소프트 그라데이션 채우기
+  const rg=ctx.createLinearGradient(0,ry0,0,ry1);
+  rg.addColorStop(0,'rgba(0,184,148,0.20)');rg.addColorStop(1,'rgba(0,184,148,0.0)');
+  ctx.beginPath();pts.forEach((p,i)=>i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
+  ctx.lineTo(pts[pts.length-1].x,ry1);ctx.lineTo(pts[0].x,ry1);ctx.closePath();
+  ctx.fillStyle=rg;ctx.fill();
+
+  ctx.beginPath();pts.forEach((p,i)=>i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
+  ctx.strokeStyle='#00b894';ctx.lineWidth=3;ctx.stroke();
+  const comU=ANIM?[0,0.5].map(off=>((nSec*0.24+off)%1)*(pts.length-1)):[];
+  pts.forEach((p,pi)=>{
+   if(ANIM){
+    const hit=comU.some(u=>Math.abs(u-pi)<0.35);
+    if(hit){ctx.fillStyle='rgba(2,132,199,0.25)';ctx.beginPath();ctx.arc(p.x,p.y,10,0,Math.PI*2);ctx.fill();}
+   }
+   ctx.fillStyle='#ffffff';ctx.strokeStyle='#00b894';ctx.lineWidth=2.4;
+   ctx.beginPath();ctx.arc(p.x,p.y,5,0,Math.PI*2);ctx.fill();ctx.stroke();
+   ctx.font=`800 15px ${MONO}`;ctx.fillStyle='#0f172a';ctx.textAlign='center';
+   ctx.fillText(p.v.toFixed(0)+'%',p.x,p.y-10);
+   ctx.fillStyle='#475569';ctx.fillText(`${p.yr}Y`,p.x,548);
+  });
+  // RUL 곡선 위를 순회하는 2중 스태거드 트레이서 비드
+  if(ANIM){
+   comU.forEach(u=>{
+    const idx=Math.min(pts.length-2,Math.floor(u)),f=u-idx;
+    const tx=pts[idx].x+(pts[idx+1].x-pts[idx].x)*f,ty=pts[idx].y+(pts[idx+1].y-pts[idx].y)*f;
+    ctx.fillStyle='rgba(0,184,148,0.28)';ctx.beginPath();ctx.arc(tx,ty,9,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#0284c7';ctx.beginPath();ctx.arc(tx,ty,4.5,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(tx,ty,2,0,Math.PI*2);ctx.fill();
+   });
+  }
+ }else{
+  ctx.font=`700 16px ${FONT}`;ctx.fillStyle='#64748b';ctx.textAlign='center';
+  ctx.fillText('RUL 예측 데이터 대기 중',1157,508);
+ }
+ const lc=V&&V.last_charge;
+ const lcTxt=hasV&&lc?`최근 충전: ${lc.type||'완속'} ${Number.isFinite(lc.kwh)?lc.kwh.toFixed(1)+'kWh':''} (${lc.soc_start??'--'}%→${(lc.soc_start??0)+(lc.soc_diff??0)}%)`:'최근 충전 내역 대기 중';
+ ctx.fillStyle='#f6f9fc';ctx.strokeStyle='#dce5ef';ctx.lineWidth=1.2;
+ rrPath(ctx,988,562,338,34,8);ctx.fill();ctx.stroke();
+ fitText(lcTxt,1157,584,322,15,12,700,'#1e293b','center','alphabetic');
+
+ // ---- 4. Zone 3: 우측 PC 동심원 파워 다이얼 + VRAM / RAM ----
+ const pcHot=(D.CPUTEMP||0)>=85||(D.HOT||0)>=90||(D.VTEMP||0)>=95;
+ const pcPeak=Math.max(S.CPULOAD||0,S.GPULOAD||0);
+ const pcSt=pcHot?{t:'THERMAL',bg:'#ffe4e6',bd:'#fb7185',fg:'#be123c'}
+  :pcPeak>=70?{t:'HIGH LOAD',bg:'#fef3c7',bd:'#fbbf24',fg:'#b45309'}
+  :{t:'NOMINAL',bg:'#e0f2fe',bd:'#7dd3fc',fg:'#0369a1'};
+ ctx.fillStyle=pcSt.bg;ctx.strokeStyle=pcSt.bd;ctx.lineWidth=1.2;
+ rrPath(ctx,1756,94,116,30,8);ctx.fill();ctx.stroke();
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle=pcSt.fg;ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(pcSt.t,1814,109);
+
+ const px=1630,py=248;
+ const cHot=(D.CPUTEMP||0)>=85,gHot=(D.HOT||0)>=90;
+ const cpuCol=cHot?'#e11d48':'#0284c7',gpuCol=gHot?'#e11d48':'#d97706';
+
+ ctx.lineCap='round';
+ ctx.strokeStyle='#e2e8f0';ctx.lineWidth=14;
+ ctx.beginPath();ctx.arc(px,py,134,a0,a0+aSpan);ctx.stroke();
+ ctx.beginPath();ctx.arc(px,py,106,a0,a0+aSpan);ctx.stroke();
+
+ // CPU/GPU 동심원 이중 역회전 브래킷 + 부하 연동 마이크로 링
+ if(ANIM){
+  ctx.save();ctx.translate(px,py);ctx.rotate(pcOuterAng);
+  ctx.strokeStyle='rgba(2,132,199,0.28)';ctx.lineWidth=2.2;ctx.lineCap='round';
+  for(let k=0;k<3;k++){const sa=k*(Math.PI*2/3);ctx.beginPath();ctx.arc(0,0,149,sa,sa+0.44);ctx.stroke();}
+  ctx.restore();
+
+  ctx.save();ctx.translate(px,py);ctx.rotate(-pcRingAng);
+  ctx.setLineDash([4,8]);ctx.strokeStyle='rgba(100,116,139,0.38)';ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.arc(0,0,120,0,Math.PI*2);ctx.stroke();
+  ctx.setLineDash([]);ctx.restore();
+ }
+
+ const cFrac=clamp((S.CPULOAD||0)/100,0,1),gFrac=clamp((S.GPULOAD||0)/100,0,1);
+ const drawPcArc=(rad,fracV,col,spd,off)=>{
+  if(fracV<=0.005)return;
+  ctx.strokeStyle=col;ctx.lineWidth=14;ctx.lineCap='round';
+  ctx.beginPath();ctx.arc(px,py,rad,a0,a0+aSpan*fracV);ctx.stroke();
+  if(ANIM){
+   const prog=(nSec*spd+off)%1,pa=a0+aSpan*fracV*prog;
+   ctx.strokeStyle='rgba(255,255,255,0.52)';ctx.lineWidth=11;
+   ctx.beginPath();ctx.arc(px,py,rad,Math.max(a0,pa-0.06),Math.min(a0+aSpan*fracV,pa+0.06));ctx.stroke();
+  }
+  const ea=a0+aSpan*fracV,ex=px+Math.cos(ea)*rad,ey=py+Math.sin(ea)*rad;
+  if(ANIM){
+   const rip=(nSec*0.85+off)%1;
+   ctx.strokeStyle=col;ctx.globalAlpha=(1-rip)*0.36;ctx.lineWidth=1.8;
+   ctx.beginPath();ctx.arc(ex,ey,8+rip*8,0,Math.PI*2);ctx.stroke();
+   ctx.globalAlpha=1;
+  }
+  ctx.fillStyle=col;ctx.beginPath();ctx.arc(ex,ey,8,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(ex,ey,3.5,0,Math.PI*2);ctx.fill();
+ };
+ drawPcArc(134,cFrac,cpuCol,0.45+cFrac*0.65,0);
+ drawPcArc(106,gFrac,gpuCol,0.42+gFrac*0.65,0.45);
+
+ ctx.textBaseline='alphabetic';
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle=cpuCol;ctx.textAlign='center';ctx.fillText('CPU',px,py-50);
+ ctx.font=`800 38px ${FONT}`;ctx.fillStyle='#0f172a';ctx.textAlign='left';
+ ctx.fillText(Number.isFinite(D.CPULOAD)?Math.round(D.CPULOAD)+'%':'--%',px-70,py-10);
+ ctx.font=`800 23px ${FONT}`;ctx.fillStyle=cHot?'#e11d48':'#0284c7';ctx.textAlign='right';
+ ctx.fillText(Number.isFinite(D.CPUTEMP)?Math.round(D.CPUTEMP)+'°C':'--',px+70,py-10);
+
+ // 중앙 구분선 미니 이퀄라이저 스펙트럼 (11바)
+ ctx.fillStyle='#dce5ef';ctx.fillRect(px-66,py+2,132,1.5);
+ if(ANIM){
+  const amp=(0.3+0.7*Math.max(cFrac,gFrac));
+  for(let b=-5;b<=5;b++){
+   const bh=2+amp*(3.5+3.5*Math.sin(nSec*6.2+b*0.85));
+   ctx.fillStyle=Math.abs(b)<=2?cpuCol:gpuCol;
+   ctx.globalAlpha=0.55;
+   ctx.fillRect(px+b*10-1.5,py+2.5-bh*0.5,3,bh);
+  }
+  ctx.globalAlpha=1;
+ }
+
+ ctx.font=`800 15px ${FONT}`;ctx.fillStyle=gpuCol;ctx.textAlign='center';ctx.fillText('GPU',px,py+20);
+ ctx.font=`800 34px ${FONT}`;ctx.fillStyle='#0f172a';ctx.textAlign='left';
+ ctx.fillText(Number.isFinite(D.GPULOAD)?Math.round(D.GPULOAD)+'%':'--%',px-68,py+50);
+ ctx.font=`800 18px ${FONT}`;ctx.fillStyle=gHot?'#e11d48':'#b45309';ctx.textAlign='right';
+ ctx.fillText(`${Number.isFinite(D.GPUTEMP)?Math.round(D.GPUTEMP):'--'}°/${Number.isFinite(D.HOT)?Math.round(D.HOT):'--'}°`,px+68,py+50);
+
+ const clkLine=`CPU ${Number.isFinite(D.CPUCLOCK)?Math.round(D.CPUCLOCK):'--'}MHz ${Number.isFinite(D.CPUPWR)?Math.round(D.CPUPWR):'--'}W · GPU ${Number.isFinite(D.GPUCLOCK)?Math.round(D.GPUCLOCK):'--'}MHz ${Number.isFinite(D.GPUPWR)?Math.round(D.GPUPWR):'--'}W (TDP ${Number.isFinite(D.TDP)?Math.round(D.TDP):'--'}%)`;
+ fitText(clkLine,px,402,496,15,12,700,'#334155','center','alphabetic');
+
+ const drawMemRow=(y,title,col,primary,sec,sub,barVal,hot)=>{
+  ctx.font=`800 15px ${FONT}`;ctx.fillStyle=hot?'#e11d48':col;ctx.textAlign='left';ctx.fillText(title,1402,y+26);
+  ctx.font=`800 40px ${FONT}`;ctx.fillStyle=hot?'#e11d48':'#0f172a';ctx.fillText(primary,1402,y+68);
+  ctx.font=`800 25px ${FONT}`;ctx.fillStyle=hot?'#e11d48':'#0f172a';ctx.textAlign='right';ctx.fillText(sec,1858,y+28);
+  fitText(sub,1858,y+52,334,15,12,700,'#475569','right','alphabetic');
+  ctx.fillStyle='#e2e8f0';rrPath(ctx,1516,y+62,342,10,5);ctx.fill();
+  const f=clamp((barVal||0)/100,0,1);
+  if(f>0.01){
+   const bw=Math.max(10,342*f);
+   ctx.fillStyle=hot?'#e11d48':col;rrPath(ctx,1516,y+62,bw,10,5);ctx.fill();
+   if(ANIM&&bw>24){
+    ctx.save();rrPath(ctx,1516,y+62,bw,10,5);ctx.clip();
+    [0,0.5].forEach(off=>{
+     const sx=1516-28+((nSec*0.36+off)%1)*(bw+56);
+     ctx.fillStyle='rgba(255,255,255,0.44)';rrPath(ctx,sx,y+62,28,10,5);ctx.fill();
+    });
+    ctx.restore();
+    ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(1516+bw-5,y+67,2.6,0,Math.PI*2);ctx.fill();
+   }
+  }
+ };
+
+ const vHot=(D.VTEMP||0)>=95;
+ drawMemRow(418,'VRAM LOAD','#7c3aed',
+  Number.isFinite(D.VLOAD)?Math.round(D.VLOAD)+'%':'--%',
+  Number.isFinite(D.VTEMP)?Math.round(D.VTEMP)+'°C':'--',
+  `${Number.isFinite(D.VUSED)?(D.VUSED/1024).toFixed(1):'--'} / ${(CFG.vram/1024).toFixed(1)} GB · ${Number.isFinite(D.GPUMCLK)?Math.round(D.GPUMCLK):'--'} MHz`,
+  S.VLOAD,vHot);
+
+ drawMemRow(512,'RAM','#059669',
+  Number.isFinite(D.RAMLOAD)?Math.round(D.RAMLOAD)+'%':'--%',
+  `${Number.isFinite(D.RUSED)?(D.RUSED/1024).toFixed(1):'--'} / ${(CFG.ram/1024).toFixed(1)} GB`,
+  `FREE ${Number.isFinite(D.RFREE)?(D.RFREE/1024).toFixed(1):'--'} GB · ${Number.isFinite(D.MEMCLK)?Math.round(D.MEMCLK):'--'} MHz`,
+  S.RAMLOAD,false);
+
+ // ---- 5. 하단 4포드 콘솔 바 (y: 620..708, h=88, 극대 가독성 + 화려한 모션) ----
+ // Pod 1: AI CARE 배지 시머 & 2줄 팁
+ if(ANIM){
+  ctx.save();rrPath(ctx,38,638,76,52,10);ctx.clip();
+  const shX=38-28+((nSec*0.38)%1)*132;
+  ctx.fillStyle='rgba(255,255,255,0.22)';
+  ctx.beginPath();ctx.moveTo(shX,638);ctx.lineTo(shX+22,638);ctx.lineTo(shX+8,690);ctx.lineTo(shX-14,690);ctx.closePath();ctx.fill();
+  ctx.restore();
+ }
+ const tipTxt=hasV?(V.tip||'배터리 관리 상태가 양호합니다.'):'설정 → 차량 배터리 탭에서 B-Lifecare 계정을 연동하세요.';
+ drawWrapped2(tipTxt,128,664,400,`700 17px ${FONT}`,'#0f172a');
+
+ // Pod 2: COOLING FAN (회전 로터+모션 아크) & NETWORK (스트리밍 쉐브론)
+ ctx.save();ctx.translate(646,646);
+ ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1.4;ctx.beginPath();ctx.arc(0,0,10.5,0,Math.PI*2);ctx.stroke();
+ ctx.rotate(fanAng);
+ if(ANIM){ctx.strokeStyle='rgba(2,132,199,0.45)';ctx.lineWidth=1.6;ctx.beginPath();ctx.arc(0,0,12.5,0,1.2);ctx.arc(0,0,12.5,Math.PI,Math.PI+1.2);ctx.stroke();}
+ ctx.fillStyle='#0284c7';
+ for(let i=0;i<6;i++){ctx.rotate(Math.PI/3);ctx.beginPath();ctx.moveTo(1.5,0);ctx.quadraticCurveTo(5.5,-4,8.8,-1);ctx.quadraticCurveTo(6,2,1.5,1.5);ctx.fill();}
+ ctx.fillStyle='#0f172a';ctx.beginPath();ctx.arc(0,0,2.2,0,Math.PI*2);ctx.fill();
+ ctx.restore();
+
+ const cpuF=Number.isFinite(D.CPUFAN)?Math.round(D.CPUFAN):'--';
+ const casF=Number.isFinite(D.FAN1)?Math.round(D.FAN1):'--';
+ ctx.font=`800 22px ${FONT}`;ctx.fillStyle='#0f172a';ctx.textAlign='left';ctx.textBaseline='middle';
+ const fanVal=`${cpuF} / ${casF}`;
+ ctx.fillText(fanVal,666,646);
+ const fw=ctx.measureText(fanVal).width;
+ ctx.font=`700 14px ${FONT}`;ctx.fillStyle='#475569';
+ ctx.fillText('RPM',666+fw+7,648);
+
+ const netDn=(S.DOWN||0)>1,netUp=(S.UP||0)>1;
+ [0,1].forEach(k=>{
+  const a=ANIM?((k===0?netDn:netUp)?(0.35+0.65*Math.abs(Math.sin(nSec*5-k))):0.28):0.75;
+  ctx.fillStyle=k===0?'#0284c7':'#059669';ctx.globalAlpha=a;
+  ctx.beginPath();ctx.arc(641+k*11,683,3.8,0,Math.PI*2);ctx.fill();
+ });
+ ctx.globalAlpha=1;
+
+ const dnTxt=`↓ ${Number.isFinite(D.DOWN)?Math.round(D.DOWN):'--'}`;
+ const upTxt=`↑ ${Number.isFinite(D.UP)?Math.round(D.UP):'--'}`;
+ ctx.font=`800 21px ${FONT}`;
+ ctx.fillStyle='#0284c7';ctx.fillText(dnTxt,666,683);
+ const dnw=ctx.measureText(dnTxt).width;
+ ctx.fillStyle='#059669';ctx.fillText(upTxt,666+dnw+16,683);
+ const upw=ctx.measureText(upTxt).width;
+ ctx.font=`700 14px ${FONT}`;ctx.fillStyle='#475569';
+ ctx.fillText('KB/s',666+dnw+16+upw+7,685);
+
+ // Pod 3: SSD / VRM / BRD 온도 타일 + 하단 호흡 인디케이터 바
+ const probes=[
+  {v:Number.isFinite(D.HDDTEMP)?Math.round(D.HDDTEMP)+'°':'--', col:(D.HDDTEMP||0)>=70?'#e11d48':'#059669'},
+  {v:Number.isFinite(D.VRM)?Math.round(D.VRM)+'°':'--', col:(D.VRM||0)>=90?'#e11d48':'#d97706'},
+  {v:Number.isFinite(D.BOARD)?Math.round(D.BOARD)+'°':'--', col:'#0284c7'}
+ ];
+ probes.forEach((p,i)=>{
+  const sx=990+i*88;
+  ctx.font=`800 24px ${FONT}`;ctx.fillStyle=i===2?'#0f172a':p.col;ctx.textAlign='center';ctx.textBaseline='alphabetic';
+  ctx.fillText(p.v,sx+41,682);
+  ctx.fillStyle=p.col;ctx.globalAlpha=ANIM?(0.42+0.48*(0.5+0.5*Math.sin(nSec*2.6+i*1.1))):0.75;
+  rrPath(ctx,sx+16,689,50,4,2);ctx.fill();
+ });
+ ctx.globalAlpha=1;
+
+ // Pod 4: 6개 스토리지 드라이브 (고부하 경고 펄스 + 순차 바 글린트)
+ const maxDrv=6,pw=93,pg=8,px0=1286;
+ for(let i=0;i<maxDrv;i++){
+  const px2=px0+i*(pw+pg),drv=ARR.drives[i],pct=drv?clamp(drv[1],0,100):0;
+  const col=!drv?'#94a3b8':pct>=90?'#e11d48':pct>=70?'#d97706':'#059669';
+  const warnBlink=drv&&pct>=90&&ANIM?(0.5+0.5*Math.sin(nSec*4)):0;
+  ctx.fillStyle=warnBlink>0?`rgba(225,29,72,${(0.04+warnBlink*0.08).toFixed(3)})`:'#f8fafc';
+  ctx.strokeStyle=warnBlink>0?'#fb7185':'#cbd5e1';ctx.lineWidth=1.2;
+  rrPath(ctx,px2,632,pw,64,10);ctx.fill();ctx.stroke();
+  ctx.font=`800 17px ${FONT}`;ctx.fillStyle='#0f172a';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(drv?drv[0]+':':'--',px2+9,662);
+  ctx.font=`800 18px ${FONT}`;ctx.fillStyle=col;ctx.textAlign='right';
+  ctx.fillText(drv?Math.round(pct)+'%':'--',px2+pw-9,662);
+  ctx.fillStyle='#e2e8f0';rrPath(ctx,px2+8,674,pw-16,8,4);ctx.fill();
+  if(drv&&pct>1){
+   const bw=Math.max(8,(pw-16)*pct/100);
+   clipBarGlow(px2+8,674,bw,8,4,col,0.28+i*0.03,18);
+  }
+ }
+}
+
+function loop(now){
+ requestAnimationFrame(loop);
+ if(now-lastDraw<1000/CFG.fps-5)return;
+ lastDraw=now;
+ const q=clamp((now-t0)/1000,0,1),e=1-Math.pow(1-Math.min(1,q*1.15),3);
+ for(const k in TO)S[k]=Number.isFinite(TO[k])?FROM[k]+(TO[k]-FROM[k])*e:NaN;
+ drawFrame(now);
+}
+
+drawFrame(performance.now());
+if(ANIM)requestAnimationFrame(loop);
+</script>
+</body>
+</html>

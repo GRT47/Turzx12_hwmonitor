@@ -1,0 +1,9 @@
+{
+  "name": "EV 파노라마 클러스터",
+  "entry": "index.html",
+  "preview": "preview.png",
+  "order": 160,
+  "photo": false,
+  "vehicle": true,
+  "description": "아이오닉·테슬라 감성의 화이트 파노라마 자동차 계기판 스타일 EV 배터리 + PC 듀얼 클러스터"
+}

@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>EV Battery & PC Dual Cockpit</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#070c14}
+  canvas{position:absolute;left:0;top:0;width:1920px;height:720px;transform-origin:0 0;display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="720"></canvas>
+<script>
+const CFG=Object.assign({theme:'evcockpit',fps:30,rotate:90,vram:10240,ram:32690,number_interval:2,smooth:.4,animate:true,weather:true,vehicle:true},window.CFG||{});
+const cv=document.getElementById('c');
+cv.style.transform=CFG.rotate===270?'translate(0,1920px) rotate(-90deg)':CFG.rotate===90?'translate(720px,0) rotate(90deg)':'';
+const ctx=cv.getContext('2d',{alpha:false});
+
+const FONT='"Segoe UI","Malgun Gothic",sans-serif';
+const MONO='"Consolas","Cascadia Mono","Segoe UI",monospace';
+const KEYS=['CPULOAD','CPUTEMP','CPUCLOCK','CPUPWR','CPUFAN','GPULOAD','GPUTEMP','HOT','GPUPWR','GPUCLOCK','TDP','VLOAD','VTEMP','VUSED','GPUMCLK','RAMLOAD','RUSED','RFREE','MEMCLK','FAN1','HDDTEMP','VRM','BOARD','DREAD','DWRITE','DOWN','UP'];
+const STEP={CPULOAD:[1,2],GPULOAD:[1,2],VLOAD:[1,1],RAMLOAD:[1,1],CPUTEMP:[1,1],GPUTEMP:[1,1],HOT:[1,1],VTEMP:[1,1],HDDTEMP:[1,1],VRM:[1,1],BOARD:[1,1],CPUCLOCK:[50,60],GPUCLOCK:[15,20],CPUPWR:[1,2],GPUPWR:[1,2],TDP:[1,2],CPUFAN:[10,20],FAN1:[10,20],VUSED:[10,30],RUSED:[10,50],RFREE:[10,50],MEMCLK:[1,10],GPUMCLK:[1,10],DREAD:[1,1],DWRITE:[1,1],DOWN:[1,1],UP:[1,1]};
+const S={},E={},D={},FROM={},TO={};
+const W={temp:null,code:null,day:true,text:'',sub:'',city:''};
+const ARR={drives:[]},TXT={uptime:'--'};
+let V=null,vSocSmooth=NaN;
+const HIST={cpu:new Array(36).fill(18),gpu:new Array(36).fill(12),vram:new Array(36).fill(22),ram:new Array(36).fill(45),down:new Array(32).fill(0),up:new Array(32).fill(0)};
+let ANIM=CFG.animate!==false,t0=performance.now(),lastNum=-1e9,first=true,lastDraw=0,prevT=performance.now(),fanAng1=0,fanAng2=0;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const WTXT=c=>c<=1?'맑음':c===2?'구름 조금':c===3?'흐림':c<=48?'안개':c<=57?'이슬비':c<=67?'비':c<=77?'눈':c<=82?'소나기':c<=86?'눈':'뇌우';
+const pushH=(arr,val)=>{if(Number.isFinite(val)){arr.shift();arr.push(val);}};
+
+function rrPath(g,x,y,w,h,r){
+ g.beginPath();g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);
+ g.lineTo(x+w,y+h-r);g.arcTo(x+w,y+h,x+w-r,y+h,r);
+ g.lineTo(x+r,y+h);g.arcTo(x,y+h,x,y+h-r,r);
+ g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.closePath();
+}
+
+function fitText(text,x,y,maxW,startSz,minSz,fontWeight,col,align='left'){
+ let sz=startSz;
+ ctx.font=`${fontWeight} ${sz}px ${FONT}`;
+ while(sz>minSz&&ctx.measureText(text).width>maxW){sz--;ctx.font=`${fontWeight} ${sz}px ${FONT}`;}
+ let out=text;
+ if(ctx.measureText(out).width>maxW){
+  while(out.length>4&&ctx.measureText(out+'…').width>maxW)out=out.slice(0,-1);
+  out+='…';
+ }
+ ctx.fillStyle=col;ctx.textAlign=align;ctx.textBaseline='alphabetic';
+ ctx.fillText(out,x,y);
+}
+
+// ---- 오프스크린 정적 배경 베이크 (shadowBlur 없음) ----
+const bgCv=document.createElement('canvas');bgCv.width=1920;bgCv.height=720;
+(function bakeBG(){
+ const b=bgCv.getContext('2d');
+ const bgG=b.createLinearGradient(0,0,1920,720);
+ bgG.addColorStop(0,'#060d15');bgG.addColorStop(0.5,'#08101a');bgG.addColorStop(1,'#090f18');
+ b.fillStyle=bgG;b.fillRect(0,0,1920,720);
+
+ // 미세 배경 도트 그리드
+ b.fillStyle='rgba(120,165,205,0.045)';
+ for(let gx=24;gx<1920;gx+=36){
+  for(let gy=92;gy<708;gy+=36)b.fillRect(gx,gy,1.5,1.5);
+ }
+
+ // 상단 통합 헤더
+ b.fillStyle='#0a1420';b.fillRect(0,0,1920,76);
+ b.fillStyle='#192c40';b.fillRect(0,75,1920,1.5);
+ // 좌측 EV · B-LIFECARE 배지
+ const evTag=b.createLinearGradient(20,18,162,56);
+ evTag.addColorStop(0,'#0ea5a0');evTag.addColorStop(1,'#0284c7');
+ b.fillStyle=evTag;rrPath(b,20,19,144,38,8);b.fill();
+ b.font=`800 14px ${FONT}`;b.fillStyle='#ffffff';b.textAlign='center';b.textBaseline='middle';
+ b.fillText('EV · B-LIFECARE',92,38);
+
+ // 헤더 구분선
+ b.fillStyle='#1b2e42';
+ b.fillRect(792,18,1.5,40);
+ b.fillRect(1284,18,1.5,40);
+ b.fillRect(1476,18,1.5,40);
+ b.font=`700 12px ${FONT}`;b.fillStyle='#67839e';b.textAlign='left';b.textBaseline='alphabetic';
+ b.fillText('PC UPTIME',1302,31);
+
+ // 중앙 듀얼 존 구분선
+ const spG=b.createLinearGradient(0,88,0,700);
+ spG.addColorStop(0,'rgba(14,165,160,0.05)');
+ spG.addColorStop(0.5,'rgba(56,189,248,0.35)');
+ spG.addColorStop(1,'rgba(14,165,160,0.05)');
+ b.fillStyle=spG;b.fillRect(959,88,2,612);
+
+ // 공통 카드 헬퍼
+ const card=(x,y,w,h,accent)=>{
+  b.fillStyle='#0b1420';b.strokeStyle='#192b3d';b.lineWidth=1.5;
+  rrPath(b,x,y,w,h,12);b.fill();b.stroke();
+  if(accent){
+   b.fillStyle=accent;rrPath(b,x+14,y,64,3,1.5);b.fill();
+  }
+ };
+
+ // 좌측: EV 배터리 카드들
+ card(20,88,928,300,'#00e5a0');
+ b.fillStyle='#16283a';b.fillRect(668,108,1.5,260);
+ b.font=`700 12px ${FONT}`;b.fillStyle='#6c88a3';b.textAlign='left';
+ b.fillText('HIGH-VOLTAGE SOC',42,114);
+ b.fillText('ESTIMATED RANGE · 주행가능거리',314,114);
+ b.fillText('BATTERY HEALTH · 잔존성능',686,114);
+
+ card(20,400,506,218,'#06b6d4');
+ b.font=`700 12px ${FONT}`;b.fillStyle='#6c88a3';
+ b.fillText('BMS PRECISION TELEMETRY',38,424);
+ // BMS 2x2 내부 웰
+ [[36,440,228,74],[278,440,232,74],[36,526,228,74],[278,526,232,74]].forEach(([wx,wy,ww,wh])=>{
+  b.fillStyle='#08101a';b.strokeStyle='#152436';b.lineWidth=1;
+  rrPath(b,wx,wy,ww,wh,8);b.fill();b.stroke();
+ });
+ b.font=`600 12px ${FONT}`;b.fillStyle='#6985a0';
+ b.fillText('팩 전압 · PACK VOLTAGE',50,460);
+ b.fillText('셀 전압 · CELL MAX / MIN',292,460);
+ b.fillText('배터리 온도 · MODULE TEMP',50,546);
+ b.fillText('절연저항 · ISOLATION',292,546);
+
+ card(538,400,410,218,'#2dd4bf');
+ b.font=`700 12px ${FONT}`;b.fillStyle='#6c88a3';
+ b.fillText('CHARGE HABIT & RUL FORECAST',556,424);
+
+ card(20,630,928,70,null);
+
+ // 우측: PC 하드웨어 2x2 카드 + 보조 행 + 드라이브
+ card(972,88,458,178,'#38bdf8');
+ card(1442,88,458,178,'#f59e0b');
+ card(972,278,458,178,'#a78bfa');
+ card(1442,278,458,178,'#34d399');
+
+ card(972,468,458,150,'#38bdf8');
+ b.font=`700 12px ${FONT}`;b.fillStyle='#6c88a3';b.textAlign='left';
+ b.fillText('COOLING & SYSTEM PROBES',990,492);
+
+ card(1442,468,458,150,'#00d8ff');
+ b.font=`700 12px ${FONT}`;b.fillStyle='#6c88a3';
+ b.fillText('NETWORK I/O & DISK THROUGHPUT',1460,492);
+
+ card(972,630,928,70,null);
+ b.font=`700 11px ${FONT}`;b.fillStyle='#6c88a3';
+ b.fillText('STORAGE',990,670);
+})();
+
+// ---- 센서 수신 ----
+function calmNumbers(now){
+ const all=now-lastNum>=CFG.number_interval*1000-60;if(all)lastNum=now;
+ for(const k of KEYS){
+  const e=E[k];if(!Number.isFinite(e)){D[k]=NaN;continue}
+  const [u,dz]=STEP[k];if(!Number.isFinite(D[k])){D[k]=Math.round(e/u)*u;continue}
+  if(!all)continue;
+  const net=k==='DOWN'||k==='UP',unit=net&&e>=1000?10:u;
+  if(Math.abs(e-D[k])>=(net?Math.max(dz,D[k]*0.05):dz)||((k.endsWith('LOAD')||k==='HOT')&&(e<0.5||e>99.4)))
+   D[k]=Math.round(e/unit)*unit;
+ }
+}
+window.feed=function(d){
+ if(!d||typeof d!=='object')return;
+ if(Array.isArray(d.drives))ARR.drives=d.drives;
+ if(d.uptime)TXT.uptime=d.uptime;
+ Object.assign(FROM,S);
+ for(const k of KEYS){
+  const v=Number.isFinite(d[k])?d[k]:NaN;
+  if(!Number.isFinite(FROM[k]))FROM[k]=first?0:v;
+  E[k]=Number.isFinite(v)?(Number.isFinite(E[k])?E[k]+(v-E[k])*CFG.smooth:v):NaN;
+  TO[k]=E[k];
+ }
+ pushH(HIST.cpu,E.CPULOAD);pushH(HIST.gpu,E.GPULOAD);
+ pushH(HIST.vram,E.VLOAD);pushH(HIST.ram,E.RAMLOAD);
+ pushH(HIST.down,E.DOWN||0);pushH(HIST.up,E.UP||0);
+ first=false;t0=performance.now();calmNumbers(t0);
+ if(!ANIM){for(const k of KEYS)S[k]=TO[k];drawFrame(t0);}
+};
+window.setWeather=function(w){if(w&&typeof w==='object')Object.assign(W,w);};
+window.setVehicle=function(v){if(v&&typeof v==='object')V=v;};
+
+function drawWeatherIcon(cx,cy,code,day,nSec){
+ ctx.save();ctx.translate(cx,cy);
+ const rot=nSec*0.45,sw=Math.sin(nSec*1.2);
+ const sun=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(rot);
+  ctx.fillStyle='#fbbf24';ctx.beginPath();ctx.arc(0,0,8.5,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#fbbf24';ctx.lineWidth=2.4;ctx.lineCap='round';
+  for(let i=0;i<8;i++){const a=i*Math.PI/4;ctx.beginPath();ctx.moveTo(Math.cos(a)*12,Math.sin(a)*12);ctx.lineTo(Math.cos(a)*17,Math.sin(a)*17);ctx.stroke()}
+  ctx.restore();
+ };
+ const moon=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox,oy);ctx.scale(sc,sc);ctx.rotate(sw*0.08);
+  ctx.fillStyle='#7dd3fc';ctx.beginPath();ctx.arc(0,0,11,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#0a1420';ctx.beginPath();ctx.arc(4,-3,9,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+ };
+ const cloud=(ox,oy,sc)=>{
+  ctx.save();ctx.translate(ox+sw*1.5,oy);ctx.scale(sc,sc);
+  ctx.fillStyle='#94a3b8';
+  ctx.beginPath();ctx.arc(-7,2,7.5,0,Math.PI*2);ctx.arc(1,-2.5,9.5,0,Math.PI*2);ctx.arc(9,2.5,7,0,Math.PI*2);ctx.fillRect(-8,2,18,7.5);ctx.fill();
+  ctx.restore();
+ };
+ if(code<=1){day?sun(0,0,1):moon(0,0,1)}
+ else if(code===2){day?sun(7,-5,0.68):moon(7,-5,0.72);cloud(-2,2.5,0.9)}
+ else if(code===3){cloud(0,2,1)}
+ else if(code<=48){cloud(0,-3,0.88);ctx.strokeStyle='#64748b';ctx.lineWidth=2.3;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(-10,8);ctx.lineTo(10,8);ctx.moveTo(-7,13);ctx.lineTo(11,13);ctx.stroke()}
+ else if(code<=67||(code>=80&&code<=82)){cloud(0,-3,0.88);ctx.strokeStyle='#38bdf8';ctx.lineWidth=2.3;ctx.lineCap='round';const ph=(nSec*1.8)%1;[-6,1,8].forEach(rx=>{ctx.beginPath();ctx.moveTo(rx-ph*2,6+ph*6);ctx.lineTo(rx-3-ph*2,13+ph*6);ctx.stroke()})}
+ else if(code<=86){cloud(0,-3,0.88);ctx.fillStyle='#bae6fd';const ph=(nSec*0.9)%1;[-7,0,8].forEach((sx,i)=>{ctx.beginPath();ctx.arc(sx+Math.sin(nSec*2+i)*1.5,8+((ph+i*0.33)%1)*8,2,0,Math.PI*2);ctx.fill()})}
+ else{cloud(0,-3,0.88);ctx.fillStyle='#fbbf24';ctx.beginPath();ctx.moveTo(1,3);ctx.lineTo(-4,12);ctx.lineTo(0,12);ctx.lineTo(-2.5,19);ctx.lineTo(6.5,9);ctx.lineTo(2,9);ctx.closePath();ctx.fill()}
+ ctx.restore();
+}
+
+function drawFan(cx,cy,r,ang,col){
+ ctx.save();ctx.translate(cx,cy);
+ ctx.strokeStyle='#1e344a';ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,0,r,0,Math.PI*2);ctx.stroke();
+ ctx.rotate(ang);ctx.fillStyle=col;
+ for(let i=0;i<6;i++){
+  ctx.rotate(Math.PI/3);
+  ctx.beginPath();ctx.moveTo(2,0);ctx.quadraticCurveTo(r*0.55,-r*0.42,r*0.86,-r*0.1);ctx.quadraticCurveTo(r*0.65,r*0.22,2,2);ctx.fill();
+ }
+ ctx.fillStyle='#e2e8f0';ctx.beginPath();ctx.arc(0,0,3.5,0,Math.PI*2);ctx.fill();
+ ctx.restore();
+}
+
+function drawSpark(arr,x,y,w,h,maxV,col,fillCol){
+ if(arr.length<2)return;
+ ctx.save();
+ ctx.fillStyle='#08101a';ctx.strokeStyle='#152436';ctx.lineWidth=1;
+ rrPath(ctx,x,y,w,h,6);ctx.fill();ctx.stroke();
+ ctx.beginPath();rrPath(ctx,x+1,y+1,w-2,h-2,5);ctx.clip();
+ const pad=5,ih=h-pad*2,step=w/(arr.length-1);
+ ctx.beginPath();
+ arr.forEach((v,i)=>{
+  const px=x+i*step,py=y+h-pad-clamp(v/maxV,0,1)*ih;
+  if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+ });
+ ctx.strokeStyle=col;ctx.lineWidth=2;ctx.lineJoin='round';ctx.stroke();
+ ctx.lineTo(x+w,y+h);ctx.lineTo(x,y+h);ctx.closePath();
+ ctx.fillStyle=fillCol;ctx.fill();
+ ctx.restore();
+}
+
+function drawFrame(now){
+ const dt=clamp((now-prevT)*0.001,0.001,0.08);prevT=now;
+ const nSec=now*0.001,d=new Date(),z=n=>String(n).padStart(2,'0');
+ ctx.drawImage(bgCv,0,0);
+
+ // ---- 1. 상단 헤더 ----
+ const veh=(V&&V.vehicle)||{};
+ const hasV=Boolean(V&&V.connected);
+ const modelTxt=hasV?(veh.model||'전기차'):'B-Lifecare 연동 대기';
+ fitText(modelTxt,178,46,296,21,15,800,'#f1f5f9','left');
+
+ // 차량 상태 배지 (충전/주행/대기/미연결)
+ const chrg=V?(V.chrg_status||0):0;
+ const keyOn=Boolean(V&&V.key_status);
+ const stMeta=!hasV?{t:'연동 대기',bg:'#1b2636',bd:'#334155',fg:'#94a3b8'}
+  :chrg===1?{t:'⚡ 급속 충전 중',bg:'rgba(245,158,11,0.16)',bd:'#f59e0b',fg:'#fde68a'}
+  :chrg===2?{t:'⚡ 완속 충전 중',bg:'rgba(0,229,160,0.16)',bd:'#00e5a0',fg:'#a7f3d0'}
+  :keyOn?{t:'주행 중 · ON',bg:'rgba(56,189,248,0.16)',bd:'#38bdf8',fg:'#bae6fd'}
+  :{t:'주차 대기 · READY',bg:'rgba(0,229,160,0.12)',bd:'#0d9488',fg:'#99f6e4'};
+ ctx.fillStyle=stMeta.bg;ctx.strokeStyle=stMeta.bd;ctx.lineWidth=1.2;
+ rrPath(ctx,490,21,158,34,7);ctx.fill();ctx.stroke();
+ ctx.font=`700 14px ${FONT}`;ctx.fillStyle=stMeta.fg;ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(stMeta.t,569,38);
+
+ // 데모/갱신 시각 태그
+ const syncTxt=V?(V.demo?`DEMO · ${V.updated||''}`:(V.updated?`SYNC ${V.updated}`:(V.status||''))):'설정 → 차량 배터리';
+ fitText(syncTxt,662,43,120,13,11,700,V&&V.demo?'#2dd4bf':'#7893ad','left');
+
+ // 날씨 + EV 기온전비효율
+ if(CFG.weather!==false){
+  const ok=Number.isFinite(W.temp)&&Number.isFinite(W.code);
+  drawWeatherIcon(824,38,ok?W.code:0,W.day!==false,nSec);
+  const wTop=(W.city||'')+(ok?` ${W.text||WTXT(W.code)} · ${Math.round(W.temp)}°`:' 날씨 대기');
+  fitText(wTop,854,35,260,18,13,800,'#eaf2fa','left');
+  if(ok&&W.sub){ctx.font=`600 12px ${FONT}`;ctx.fillStyle='#7893ad';ctx.textAlign='left';ctx.fillText(W.sub,854,56);}
+ }
+ if(hasV&&Number.isFinite(V.weather_eff)){
+  ctx.fillStyle='rgba(0,229,160,0.10)';ctx.strokeStyle='#155e63';ctx.lineWidth=1.2;
+  rrPath(ctx,1134,20,132,36,8);ctx.fill();ctx.stroke();
+  ctx.font=`700 12px ${FONT}`;ctx.fillStyle='#5eead4';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(`기온효율 ${Math.round(V.weather_eff)}%`,1200,38);
+ }
+
+ // PC UPTIME & 마스터 시계
+ ctx.font=`800 22px ${FONT}`;ctx.fillStyle='#eaf2fa';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText(TXT.uptime||'--',1302,56);
+ const dow='일월화수목금토'[d.getDay()]+'요일';
+ ctx.font=`800 38px ${MONO}`;ctx.fillStyle='#f8fafc';ctx.textAlign='right';
+ ctx.fillText(`${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`,1896,44);
+ ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#7893ad';
+ ctx.fillText(`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} (${dow})`,1896,64);
+
+ // ---- 2. 좌측: EV 배터리 텔레메트리 ----
+ const targetSoc=hasV&&Number.isFinite(V.soc)?clamp(V.soc,0,100):0;
+ if(!Number.isFinite(vSocSmooth))vSocSmooth=targetSoc;
+ else vSocSmooth+=((targetSoc-vSocSmooth)*(ANIM?0.12:1));
+ const socCol=!hasV?'#475569':targetSoc<20?'#ff3b5c':targetSoc<40?'#f59e0b':'#00e5a0';
+
+ // 2-1. 원형 SoC 아크 게이지
+ const gx=166,gy=242,gr=102,a0=Math.PI*0.75,aSpan=Math.PI*1.5;
+ ctx.lineCap='round';
+ ctx.strokeStyle='#132233';ctx.lineWidth=16;
+ ctx.beginPath();ctx.arc(gx,gy,gr,a0,a0+aSpan);ctx.stroke();
+ const frac=clamp(vSocSmooth/100,0,1);
+ if(hasV&&frac>0.005){
+  ctx.strokeStyle=socCol;ctx.lineWidth=16;
+  ctx.beginPath();ctx.arc(gx,gy,gr,a0,a0+aSpan*frac);ctx.stroke();
+  if(chrg>0&&ANIM){
+   const pulse=(nSec*0.9)%1,pa=a0+aSpan*frac*pulse;
+   ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(gx+Math.cos(pa)*gr,gy+Math.sin(pa)*gr,4,0,Math.PI*2);ctx.fill();
+  }
+ }
+ // 목표 SoC 마커
+ const tSoc=hasV&&Number.isFinite(V.alarm_target_soc)?clamp(V.alarm_target_soc,10,100):80;
+ const ta=a0+aSpan*(tSoc/100);
+ ctx.strokeStyle='#f8fafc';ctx.lineWidth=3;
+ ctx.beginPath();ctx.moveTo(gx+Math.cos(ta)*(gr-12),gy+Math.sin(ta)*(gr-12));ctx.lineTo(gx+Math.cos(ta)*(gr+12),gy+Math.sin(ta)*(gr+12));ctx.stroke();
+
+ ctx.font=`800 54px ${FONT}`;ctx.fillStyle=hasV?'#ffffff':'#64748b';ctx.textAlign='center';ctx.textBaseline='alphabetic';
+ ctx.fillText(hasV?Math.round(targetSoc)+'%':'--%',gx,gy+12);
+ ctx.font=`700 13px ${MONO}`;ctx.fillStyle=socCol;
+ ctx.fillText('SOC',gx,gy+36);
+ ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#7893ad';
+ ctx.fillText(`목표 ${tSoc}%`,gx,gy+104);
+
+ // 2-2. 주행가능거리 + 12셀 고전압 팩 바
+ const rngStr=hasV&&Number.isFinite(V.range_km)?String(Math.round(V.range_km)):'--';
+ ctx.font=`800 66px ${FONT}`;ctx.fillStyle='#f8fafc';ctx.textAlign='left';
+ ctx.fillText(rngStr,314,190);
+ const rW=ctx.measureText(rngStr).width;
+ ctx.font=`700 24px ${FONT}`;ctx.fillStyle='#38bdf8';ctx.fillText('km',314+rW+8,190);
+
+ const segN=12,sw=22,sg=5,sx0=314,sy0=214,sh=48;
+ const litN=hasV?Math.round((vSocSmooth/100)*segN):0;
+ const chgPhase=(nSec*3.2)%segN;
+ for(let i=0;i<segN;i++){
+  const sx=sx0+i*(sw+sg),on=i<litN,nxt=chrg>0&&i===litN&&ANIM;
+  ctx.fillStyle=on?socCol:(nxt&&Math.floor(nSec*3)%2===0?'rgba(0,229,160,0.45)':'#122132');
+  rrPath(ctx,sx,sy0,sw,sh,4);ctx.fill();
+  if(on&&ANIM){
+   const wave=chrg>0?(Math.abs(i-chgPhase)<1.5?0.28:0):(i===litN-1?0.18:0);
+   if(wave>0){ctx.fillStyle=`rgba(255,255,255,${wave})`;rrPath(ctx,sx,sy0,sw,sh,4);ctx.fill();}
+  }
+ }
+
+ const evSub=(x,lbl,val)=>{
+  ctx.font=`600 12px ${FONT}`;ctx.fillStyle='#6b87a2';ctx.textAlign='left';ctx.fillText(lbl,x,310);
+  ctx.font=`800 18px ${FONT}`;ctx.fillStyle='#e2e8f0';ctx.fillText(val,x,338);
+ };
+ evSub(312,'평균 전비',hasV&&Number.isFinite(V.eff_avg)?`${V.eff_avg.toFixed(1)} km/kWh`:'--');
+ evSub(440,'최근 주행',hasV&&Number.isFinite(V.eff_last)?`${V.eff_last.toFixed(1)} km/kWh`:'--');
+ evSub(564,'누적',hasV&&Number.isFinite(veh.odometer)?`${Math.round(veh.odometer/1000*10)/10}k km`:'--');
+
+ // 2-3. 우측 건강 스택 (SOHC / 수명점수 / 스트레스)
+ ctx.font=`800 36px ${FONT}`;ctx.fillStyle='#00e5a0';ctx.textAlign='left';
+ ctx.fillText(hasV&&Number.isFinite(V.sohc)?V.sohc.toFixed(1)+'%':'--%',686,162);
+ if(hasV&&V.sohc_status){
+  ctx.fillStyle='rgba(0,229,160,0.14)';ctx.strokeStyle='#00e5a0';ctx.lineWidth=1;
+  rrPath(ctx,846,136,78,26,6);ctx.fill();ctx.stroke();
+  ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#6ee7b7';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(V.sohc_status,885,149);
+ }
+ ctx.font=`600 13px ${FONT}`;ctx.fillStyle='#7893ad';ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.fillText(hasV&&Number.isFinite(V.energy_kwh)?`${V.energy_kwh.toFixed(1)} / ${(V.energy_spec_kwh||77.4).toFixed(1)} kWh 가용`:'가용 에너지 -- kWh',686,188);
+
+ ctx.fillStyle='#16283a';ctx.fillRect(686,204,240,1);
+ ctx.font=`600 12px ${FONT}`;ctx.fillStyle='#6c88a3';ctx.fillText('수명 점수 · LIFE SCORE',686,226);
+ ctx.font=`800 28px ${FONT}`;ctx.fillStyle='#38bdf8';
+ ctx.fillText(hasV&&Number.isFinite(V.life_score)?`${V.life_score.toFixed(1)}점`:'--',686,260);
+ if(hasV&&Number.isFinite(V.rank_per)){
+  ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#93c5fd';ctx.textAlign='right';
+  ctx.fillText(`상위 ${V.rank_per.toFixed(1)}%`,926,258);
+ }
+
+ const sBar=(y,lbl,val,col)=>{
+  ctx.font=`600 12px ${FONT}`;ctx.fillStyle='#7893ad';ctx.textAlign='left';ctx.fillText(lbl,686,y);
+  ctx.font=`700 13px ${MONO}`;ctx.fillStyle='#cbd5e1';ctx.textAlign='right';ctx.fillText(hasV&&Number.isFinite(val)?val.toFixed(1):'--',926,y);
+  ctx.fillStyle='#122132';rrPath(ctx,686,y+6,240,6,3);ctx.fill();
+  if(hasV&&Number.isFinite(val)) {ctx.fillStyle=col;rrPath(ctx,686,y+6,Math.max(8,240*clamp(val/100,0,1)),6,3);ctx.fill();}
+ };
+ sBar(296,'충전 스트레스 (낮을수록 양호)',V?V.stress_chg:null,'#2dd4bf');
+ sBar(342,'주행 스트레스 (낮을수록 양호)',V?V.stress_drv:null,'#38bdf8');
+
+ // 2-4. BMS 정밀 카드
+ const dtc=V?V.dtc_cnt:null;
+ ctx.fillStyle=(dtc||0)>0?'rgba(255,59,92,0.18)':'rgba(0,229,160,0.14)';
+ ctx.strokeStyle=(dtc||0)>0?'#ff3b5c':'#0d9488';ctx.lineWidth=1;
+ rrPath(ctx,406,408,104,24,6);ctx.fill();ctx.stroke();
+ ctx.font=`700 12px ${FONT}`;ctx.fillStyle=(dtc||0)>0?'#fda4af':'#5eead4';ctx.textAlign='center';ctx.textBaseline='middle';
+ ctx.fillText(hasV&&dtc!==null?(dtc>0?`DTC ${dtc}건`:'DTC 0 정상'):'DTC --',458,420);
+
+ ctx.textAlign='left';ctx.textBaseline='alphabetic';
+ ctx.font=`800 28px ${FONT}`;ctx.fillStyle='#f8fafc';
+ ctx.fillText(hasV&&Number.isFinite(V.pack_v)?`${V.pack_v.toFixed(1)} V`:'-- V',50,498);
+ const cellTxt=hasV&&Number.isFinite(V.cell_max_v)?`${V.cell_max_v.toFixed(3)} / ${V.cell_min_v.toFixed(3)}V`:'--';
+ ctx.font=`800 21px ${FONT}`;ctx.fillStyle='#e2e8f0';ctx.fillText(cellTxt,292,496);
+ if(hasV&&Number.isFinite(V.cell_diff_mv)){
+  ctx.font=`700 12px ${MONO}`;ctx.fillStyle='#38bdf8';ctx.textAlign='right';ctx.fillText(`Δ${V.cell_diff_mv}mV`,498,496);
+ }
+ ctx.textAlign='left';
+ const tTxt=hasV&&Number.isFinite(V.temp_min)?`${V.temp_min.toFixed(1)}° ~ ${V.temp_max.toFixed(1)}°C`:'-- °C';
+ ctx.font=`800 24px ${FONT}`;ctx.fillStyle='#38bdf8';ctx.fillText(tTxt,50,584);
+ ctx.font=`800 25px ${FONT}`;ctx.fillStyle='#00e5a0';
+ ctx.fillText(hasV&&Number.isFinite(V.isolation_kohm)?`${Math.round(V.isolation_kohm).toLocaleString()} kΩ`:'-- kΩ',292,584);
+
+ // 2-5. 충전 습관 + RUL 예측 곡선
+ ctx.font=`700 13px ${FONT}`;ctx.fillStyle='#5eead4';ctx.textAlign='right';
+ ctx.fillText(hasV&&Number.isFinite(V.regen_eff)?`회생효율 ${V.regen_eff.toFixed(1)}%`:'회생 --%',930,424);
+
+ const slow=V&&Number.isFinite(V.slow_cnt)?V.slow_cnt:0;
+ const fast=V&&Number.isFinite(V.fast_cnt)?V.fast_cnt:0;
+ const totC=slow+fast;
+ const slowPct=totC>0?Math.round(slow*100/totC):0;
+ ctx.font=`600 13px ${FONT}`;ctx.fillStyle='#a7f3d0';ctx.textAlign='left';
+ ctx.fillText(hasV&&totC>0?`완속 ${slow}회 (${slowPct}%)`:'완속 --',556,456);
+ ctx.fillStyle='#fde68a';ctx.textAlign='right';
+ ctx.fillText(hasV&&totC>0?`급속 ${fast}회 (${100-slowPct}%)`:'급속 --',930,456);
+ ctx.fillStyle='#122132';rrPath(ctx,556,466,374,12,6);ctx.fill();
+ if(hasV&&totC>0){
+  const swPx=Math.max(10,374*(slow/totC));
+  ctx.fillStyle='#00e5a0';rrPath(ctx,556,466,swPx,12,6);ctx.fill();
+  if(fast>0){ctx.fillStyle='#f59e0b';rrPath(ctx,556+swPx-4,466,374-swPx+4,12,4);ctx.fill();}
+ }
+
+ ctx.font=`700 12px ${FONT}`;ctx.fillStyle='#6c88a3';ctx.textAlign='left';
+ ctx.fillText('연차별 잔존수명 예측 (RUL)',556,506);
+ const rul=hasV&&Array.isArray(V.rul)?V.rul:[];
+ if(rul.length>=2){
+  const rx0=572,rx1=912,ry0=534,ry1=588;
+  ctx.strokeStyle='#152638';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(rx0,ry1);ctx.lineTo(rx1,ry1);ctx.stroke();
+  const pts=rul.map((p,i)=>({
+   x:rx0+i*((rx1-rx0)/(rul.length-1)),
+   y:ry0+(1-clamp((p[1]-70)/30,0,1))*(ry1-ry0),
+   yr:p[0],v:p[1]
+  }));
+  ctx.beginPath();pts.forEach((p,i)=>i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
+  ctx.strokeStyle='#2dd4bf';ctx.lineWidth=2.5;ctx.stroke();
+  pts.forEach(p=>{
+   ctx.fillStyle='#0b1420';ctx.strokeStyle='#2dd4bf';ctx.lineWidth=2;
+   ctx.beginPath();ctx.arc(p.x,p.y,4.5,0,Math.PI*2);ctx.fill();ctx.stroke();
+   ctx.font=`700 11px ${MONO}`;ctx.fillStyle='#cbd5e1';ctx.textAlign='center';
+   ctx.fillText(p.v.toFixed(0)+'%',p.x,p.y-9);
+   ctx.fillStyle='#6c88a3';ctx.fillText(`${p.yr}Y`,p.x,606);
+  });
+ }else{
+  ctx.font=`600 13px ${FONT}`;ctx.fillStyle='#4b647d';ctx.textAlign='center';
+  ctx.fillText('RUL 예측 데이터 대기 중',743,566);
+ }
+
+ // 2-6. 하단 EV 팁 & 최근 충전 바
+ const lc=V&&V.last_charge;
+ let tipStart=38;
+ if(hasV&&lc){
+  const lcTxt=`최근 충전 · ${lc.type||'완속'} ${Number.isFinite(lc.kwh)?lc.kwh.toFixed(1)+'kWh':''} (${lc.soc_start??'--'}%→${(lc.soc_start??0)+(lc.soc_diff??0)}%)`;
+  ctx.font=`700 13px ${FONT}`;
+  const bw=Math.min(340,ctx.measureText(lcTxt).width+26);
+  ctx.fillStyle='#102032';ctx.strokeStyle='#1f3b54';ctx.lineWidth=1;
+  rrPath(ctx,34,648,bw,34,7);ctx.fill();ctx.stroke();
+  ctx.fillStyle='#5eead4';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(lcTxt,34+bw*0.5,665);
+  tipStart=34+bw+14;
+ }
+ const tipTxt=hasV?(V.tip||'배터리 관리 상태가 양호합니다.'):'설정 → 차량 배터리 탭에서 B-Lifecare 계정을 연동하거나 데모 모드를 켜세요.';
+ fitText(tipTxt,tipStart,670,930-tipStart,14,12,600,'#cbd5e1','left');
+
+ // ---- 3. 우측: PC 하드웨어 텔레메트리 ----
+ const drawPcCard=(x,y,col,fillCol,title,valStr,secStr,secHot,subStr,barPct,histArr)=>{
+  ctx.font=`800 14px ${FONT}`;ctx.fillStyle=col;ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText(title,x+18,y+28);
+  ctx.font=`800 22px ${FONT}`;ctx.fillStyle=secHot?'#ff4d6d':'#f1f5f9';ctx.textAlign='right';
+  ctx.fillText(secStr,x+440,y+31);
+
+  ctx.font=`800 62px ${FONT}`;ctx.fillStyle=secHot?'#ff4d6d':'#f8fafc';ctx.textAlign='left';
+  ctx.fillText(valStr,x+18,y+112);
+
+  drawSpark(histArr,x+228,y+56,212,60,100,col,fillCol);
+
+  ctx.font=`600 14px ${FONT}`;ctx.fillStyle='#8aa4be';ctx.textAlign='left';
+  ctx.fillText(subStr,x+18,y+142);
+
+  ctx.fillStyle='#132233';rrPath(ctx,x+18,y+154,422,7,3.5);ctx.fill();
+  const f=clamp((barPct||0)/100,0,1);
+  if(f>0.01){ctx.fillStyle=secHot?'#ff4d6d':col;rrPath(ctx,x+18,y+154,Math.max(10,422*f),7,3.5);ctx.fill();}
+ };
+
+ drawPcCard(972,88,'#38bdf8','rgba(56,189,248,0.16)','CPU',
+  Number.isFinite(D.CPULOAD)?Math.round(D.CPULOAD)+'%':'--%',
+  Number.isFinite(D.CPUTEMP)?Math.round(D.CPUTEMP)+'°C':'--', (D.CPUTEMP||0)>=85,
+  `${Number.isFinite(D.CPUCLOCK)?Math.round(D.CPUCLOCK):'--'} MHz  ·  ${Number.isFinite(D.CPUPWR)?Math.round(D.CPUPWR):'--'} W`,
+  S.CPULOAD, HIST.cpu);
+
+ drawPcCard(1442,88,'#f59e0b','rgba(245,158,11,0.16)','GPU',
+  Number.isFinite(D.GPULOAD)?Math.round(D.GPULOAD)+'%':'--%',
+  `${Number.isFinite(D.GPUTEMP)?Math.round(D.GPUTEMP):'--'}° / HOT ${Number.isFinite(D.HOT)?Math.round(D.HOT):'--'}°`, (D.HOT||0)>=90,
+  `${Number.isFinite(D.GPUCLOCK)?Math.round(D.GPUCLOCK):'--'} MHz · ${Number.isFinite(D.GPUPWR)?Math.round(D.GPUPWR):'--'} W · TDP ${Number.isFinite(D.TDP)?Math.round(D.TDP):'--'}%`,
+  S.GPULOAD, HIST.gpu);
+
+ // VRAM (로드% 주 / 온도°C 부)
+ drawPcCard(972,278,'#a78bfa','rgba(167,139,250,0.16)','VRAM LOAD',
+  Number.isFinite(D.VLOAD)?Math.round(D.VLOAD)+'%':'--%',
+  Number.isFinite(D.VTEMP)?Math.round(D.VTEMP)+'°C':'--', (D.VTEMP||0)>=95,
+  `${Number.isFinite(D.VUSED)?(D.VUSED/1024).toFixed(1):'--'} / ${(CFG.vram/1024).toFixed(1)} GB  ·  ${Number.isFinite(D.GPUMCLK)?Math.round(D.GPUMCLK):'--'} MHz`,
+  S.VLOAD, HIST.vram);
+
+ drawPcCard(1442,278,'#34d399','rgba(52,211,153,0.16)','RAM',
+  Number.isFinite(D.RAMLOAD)?Math.round(D.RAMLOAD)+'%':'--%',
+  `${Number.isFinite(D.RUSED)?(D.RUSED/1024).toFixed(1):'--'} / ${(CFG.ram/1024).toFixed(1)} GB`, false,
+  `FREE ${Number.isFinite(D.RFREE)?(D.RFREE/1024).toFixed(1):'--'} GB  ·  ${Number.isFinite(D.MEMCLK)?Math.round(D.MEMCLK):'--'} MHz`,
+  S.RAMLOAD, HIST.ram);
+
+ // 3-2. 쿨링 팬 + 보조 온도
+ if(ANIM){
+  fanAng1+=(2.2+clamp((S.CPUFAN||600)/400,0.5,8))*dt;
+  fanAng2+=(2.0+clamp((S.FAN1||600)/400,0.5,8))*dt;
+ }
+ drawFan(1012,534,19,fanAng1,'#38bdf8');
+ ctx.font=`700 12px ${FONT}`;ctx.fillStyle='#7893ad';ctx.textAlign='left';ctx.fillText('CPU FAN',1042,526);
+ ctx.font=`800 20px ${FONT}`;ctx.fillStyle='#f8fafc';ctx.fillText(`${Number.isFinite(D.CPUFAN)?Math.round(D.CPUFAN):'--'} RPM`,1042,549);
+
+ drawFan(1224,534,19,fanAng2,'#2dd4bf');
+ ctx.font=`700 12px ${FONT}`;ctx.fillStyle='#7893ad';ctx.fillText('CASE FAN',1254,526);
+ ctx.font=`800 20px ${FONT}`;ctx.fillStyle='#99f6e4';ctx.fillText(`${Number.isFinite(D.FAN1)?Math.round(D.FAN1):'--'} RPM`,1254,549);
+
+ const chip=(x,lbl,val,vc)=>{
+  ctx.fillStyle='#08101a';ctx.strokeStyle='#152436';ctx.lineWidth=1;
+  rrPath(ctx,x,572,134,32,6);ctx.fill();ctx.stroke();
+  ctx.font=`700 12px ${FONT}`;ctx.fillStyle='#7893ad';ctx.textAlign='left';ctx.fillText(lbl,x+10,592);
+  ctx.font=`800 16px ${FONT}`;ctx.fillStyle=vc;ctx.textAlign='right';ctx.fillText(val,x+124,592);
+ };
+ chip(990,'SSD',Number.isFinite(D.HDDTEMP)?Math.round(D.HDDTEMP)+'°C':'--',(D.HDDTEMP||0)>=70?'#ff4d6d':'#34d399');
+ chip(1134,'VRM',Number.isFinite(D.VRM)?Math.round(D.VRM)+'°C':'--',(D.VRM||0)>=90?'#ff4d6d':'#fbbf24');
+ chip(1278,'BRD',Number.isFinite(D.BOARD)?Math.round(D.BOARD)+'°C':'--','#e2e8f0');
+
+ // 3-3. 네트워크 & 디스크 I/O
+ ctx.font=`800 20px ${FONT}`;ctx.fillStyle='#38bdf8';ctx.textAlign='left';
+ ctx.fillText(`↓ ${Number.isFinite(D.DOWN)?Math.round(D.DOWN):'--'} KB/s`,1460,530);
+ ctx.fillStyle='#34d399';
+ ctx.fillText(`↑ ${Number.isFinite(D.UP)?Math.round(D.UP):'--'} KB/s`,1460,560);
+ ctx.font=`600 13px ${FONT}`;ctx.fillStyle='#8aa4be';
+ const drd=Number.isFinite(D.DREAD)?Math.round(D.DREAD):'--';
+ const dwr=Number.isFinite(D.DWRITE)?Math.round(D.DWRITE):'--';
+ ctx.fillText(`DISK I/O   R ${drd} · W ${dwr} MB/s`,1460,596);
+ const netMax=Math.max(100,...HIST.down,...HIST.up);
+ drawSpark(HIST.down,1676,506,206,88,netMax,'#38bdf8','rgba(56,189,248,0.16)');
+
+ // 3-4. PC 스토리지 스트립 (최대 6개)
+ const maxDrv=6,pw=126,pg=10,px0=1070;
+ for(let i=0;i<maxDrv;i++){
+  const px=px0+i*(pw+pg),drv=ARR.drives[i],pct=drv?clamp(drv[1],0,100):0;
+  const col=!drv?'#475569':pct>=90?'#ff4d6d':pct>=70?'#f59e0b':'#34d399';
+  ctx.fillStyle='#08101a';ctx.strokeStyle='#152436';ctx.lineWidth=1;
+  rrPath(ctx,px,644,pw,42,7);ctx.fill();ctx.stroke();
+  ctx.font=`800 15px ${FONT}`;ctx.fillStyle='#e2e8f0';ctx.textAlign='left';ctx.fillText(drv?drv[0]+':':'--',px+10,668);
+  ctx.font=`800 15px ${FONT}`;ctx.fillStyle=col;ctx.textAlign='right';ctx.fillText(drv?Math.round(pct)+'%':'--',px+pw-10,668);
+  ctx.fillStyle='#132233';rrPath(ctx,px+8,676,pw-16,4,2);ctx.fill();
+  if(drv&&pct>1){ctx.fillStyle=col;rrPath(ctx,px+8,676,Math.max(6,(pw-16)*pct/100),4,2);ctx.fill();}
+ }
+}
+
+function loop(now){
+ requestAnimationFrame(loop);
+ if(now-lastDraw<1000/CFG.fps-5)return;
+ lastDraw=now;
+ const q=clamp((now-t0)/1000,0,1),e=1-Math.pow(1-Math.min(1,q*1.15),3);
+ for(const k in TO)S[k]=Number.isFinite(TO[k])?FROM[k]+(TO[k]-FROM[k])*e:NaN;
+ drawFrame(now);
+}
+
+drawFrame(performance.now());
+if(ANIM)requestAnimationFrame(loop);
+</script>
+</body>
+</html>
